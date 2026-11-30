@@ -79,6 +79,24 @@ async def _background_verification_loop():
         await asyncio.sleep(settings.verification_interval_seconds)
 
 
+async def _background_widget_warm_loop():
+    """
+    Proactively warms active widget cells every 6 minutes so WidgetKit timelines
+    receive instant cache hits without waiting for upstream fetches.
+    """
+    await asyncio.sleep(15)
+    while True:
+        try:
+            from app.api.v1.endpoints.notifications import warm_active_widget_caches
+            await warm_active_widget_caches()
+        except asyncio.CancelledError:
+            break
+        except Exception as e:
+            print(f"⚠️ Background widget warm loop warning: {e}")
+
+        await asyncio.sleep(360)
+
+
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     print(f"⚡️ {settings.app_name} v{settings.app_version} starting up on {settings.host}:{settings.port}...")
@@ -86,9 +104,11 @@ async def lifespan(app: FastAPI):
     await db_manager.connect()
     doppler_task = asyncio.create_task(_background_doppler_loop())
     bg_task = asyncio.create_task(_background_verification_loop())
+    widget_warm_task = asyncio.create_task(_background_widget_warm_loop())
     yield
     doppler_task.cancel()
     bg_task.cancel()
+    widget_warm_task.cancel()
     await http_pool.close()
     await db_manager.disconnect()
     print(f"⚡️ {settings.app_name} shutting down...")

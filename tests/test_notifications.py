@@ -1080,3 +1080,232 @@ async def test_briefing_uses_subscriber_coords_and_reconciles_current_extremes(t
         assert "High 14°C / Low -1°C" in captured_batches[0]["body"]
 
 
+def _build_rich_mock_wx(now_utc: datetime) -> WeatherResponse:
+    from app.models.weather import HourlyForecastModel
+
+    cur = WeatherDataModel(
+        cityName="Ann Arbor",
+        temperature=10.0,
+        feelsLike=7.5,
+        condition=WeatherCondition.PARTLY_CLOUDY,
+        tempMin=4.0,
+        tempMax=15.0,
+        humidity=62,
+        windSpeed=18.0,
+        windGust=32.0,
+        windDirection=270,
+        uvIndex=6.0,
+        airPressure=1012.0,
+        visibility=16.0,
+        usAqi=34,
+        aqiCategory="Good",
+        pm25=7.2,
+        dewPoint=3.0,
+        isDay=True,
+        observedWeatherCode=2,
+    )
+    hourly = []
+    base_hour = now_utc.replace(minute=0, second=0, microsecond=0)
+    for idx in range(28):
+        t = base_hour + timedelta(hours=idx)
+        hourly.append(
+            HourlyForecastModel(
+                time=t,
+                temperature=10.0 + (idx % 6),
+                feelsLike=8.0 + (idx % 6),
+                condition=WeatherCondition.PARTLY_CLOUDY,
+                wmoCode=2,
+                precipitationChance=15,
+                windSpeed=16.0 + idx * 0.5,
+                windGusts=28.0 + idx * 0.5,
+                windDirection=(270 + idx * 5) % 360,
+                humidity=60 + (idx % 10),
+                uvIndex=8.0 if idx == 3 else 3.0,
+                dewPoint=2.5,
+                pressure=1014.0 if idx == 3 else 1012.0,
+                isDay=True,
+            )
+        )
+    daily = [
+        DailyForecastModel(
+            date=base_hour,
+            condition=WeatherCondition.PARTLY_CLOUDY,
+            wmoCode=2,
+            minTemperature=4.0,
+            maxTemperature=15.0,
+            precipitationChance=15,
+            sunrise="2026-11-29T07:35:00",
+            sunset="2026-11-29T17:04:00",
+        )
+    ]
+    return WeatherResponse(
+        current=cur,
+        hourly=hourly,
+        daily=daily,
+        dopplerTelemetry=RadarLocalTelemetry(
+            inConusGrid=True,
+            currentDbz=0.0,
+            precipRateMmHr=0.0,
+            minuteByMinuteRates=[0.0] * 61,
+        ),
+        utcOffsetSeconds=-18000,
+    )
+
+
+@pytest.mark.asyncio
+async def test_refresh_stale_widget_entry_populates_telemetry_and_24_hours():
+    from app.api.v1.endpoints import notifications as notif_ep
+
+    now_utc = datetime.now(timezone.utc)
+    mock_wx = _build_rich_mock_wx(now_utc)
+    with patch.object(notif_ep.weather_service, "get_forecast", new=AsyncMock(return_value=mock_wx)):
+        refreshed = await notif_ep._refresh_stale_widget_entry(
+            {
+                "latitude": 42.26,
+                "longitude": -83.77,
+                "unitSymbol": "F",
+                "locationName": "Ann Arbor",
+                "uvIndex": 1,
+                "windSpeed": 2,
+                "usAqi": 99,
+            }
+        )
+
+    assert len(refreshed["hourlyItems"]) == 24
+    assert refreshed["uvIndex"] == 6
+    assert refreshed["uvCategory"] == "High"
+    assert refreshed["peakUvLabel"].startswith("Peak ")
+    assert refreshed["windSpeed"] == 11  # 18 km/h -> 11 mph
+    assert refreshed["windGusts"] == 20  # 32 km/h -> 20 mph
+    assert refreshed["windCardinal"] == "W"
+    assert refreshed["usAqi"] == 34
+    assert refreshed["aqiCategory"] == "Good"
+    assert refreshed["pm25"] == 7.2
+    assert refreshed["humidityPct"] == 62
+    assert refreshed["dewPoint"] == 37  # 3 C -> 37 F
+    assert refreshed["visibilityVal"] == 10
+    assert refreshed["flightCategory"] == "VFR"
+    assert refreshed["pressureDisplay"] == '29.88"'
+    assert refreshed["pressureTrend"] == "Rising"
+    assert refreshed["solarLabel"] == "Sunset"
+    assert refreshed["solarTime"] == "5:04P"
+
+    first_hr = refreshed["hourlyItems"][0]
+    assert "feelsLike" in first_hr
+    assert "windSpeed" in first_hr
+    assert "windGusts" in first_hr
+    assert "windDirectionDeg" in first_hr
+    assert "windCardinal" in first_hr
+    assert "uvIndex" in first_hr
+    assert "humidityPct" in first_hr
+    assert "dewPoint" in first_hr
+    assert "isDay" in first_hr
+
+
+@pytest.mark.asyncio
+async def test_widget_sync_single_flight_and_swr():
+    import asyncio
+    from starlette.requests import Request
+    from fastapi import Response
+    from app.api.v1.endpoints import notifications as notif_ep
+
+    notif_ep._WIDGET_SYNC_CACHE.clear()
+    notif_ep._INFLIGHT_WIDGET_REFRESHES.clear()
+    notif_ep._ACTIVE_WIDGET_CELLS.clear()
+
+    now_ms = time.time() * 1000.0
+    stale_entry = {
+        "deviceId": "dev_sf_1",
+        "latitude": 42.26,
+        "longitude": -83.77,
+        "unitSymbol": "F",
+        "locationName": "Ann Arbor",
+        "timestampMs": now_ms - (10 * 60 * 1000.0),  # 10m old (in SWR 8m..20m window)
+        "currentTemp": 40,
+        "hourlyItems": [],
+        "dailyItems": [],
+    }
+    notif_ep._store_widget_entry(stale_entry, client_ip="1.2.3.4")
+
+    mock_wx = _build_rich_mock_wx(datetime.now(timezone.utc))
+    call_count = 0
+
+    async def slow_forecast(**kwargs):
+        nonlocal call_count
+        call_count += 1
+        await asyncio.sleep(0.35)
+        return mock_wx
+
+    def make_req() -> Request:
+        return Request({"type": "http", "headers": [], "client": ("1.2.3.4", 12345)})
+
+    with patch.object(notif_ep.weather_service, "get_forecast", side_effect=slow_forecast), \
+         patch.object(notif_ep, "_WIDGET_SWR_WAIT_SECONDS", 0.12):
+        # 3 concurrent stale requests during SWR window should return cached immediately & coalesce to 1 upstream call
+        results = await asyncio.gather(
+            notif_ep.get_widget_sync(make_req(), Response(), device_id="dev_sf_1", push_device_id=None, lat=42.26, lon=-83.77, unit="F", location_name=None, gps_live=True),
+            notif_ep.get_widget_sync(make_req(), Response(), device_id="dev_sf_1", push_device_id=None, lat=42.26, lon=-83.77, unit="F", location_name=None, gps_live=True),
+            notif_ep.get_widget_sync(make_req(), Response(), device_id="dev_sf_1", push_device_id=None, lat=42.26, lon=-83.77, unit="F", location_name=None, gps_live=True),
+        )
+        assert call_count == 1
+        assert all(r["currentTemp"] == 40 for r in results)
+
+        # Wait for background single-flight task to finish and verify cache is now fresh (50F = 10C)
+        await asyncio.sleep(0.35)
+        resp = Response()
+        fresh = await notif_ep.get_widget_sync(make_req(), resp, device_id="dev_sf_1", push_device_id=None, lat=42.26, lon=-83.77, unit="F", location_name=None, gps_live=True)
+        assert call_count == 1
+        assert fresh["currentTemp"] == 50
+        assert resp.headers["Cache-Control"] == "no-store, no-cache, must-revalidate"
+
+
+@pytest.mark.asyncio
+async def test_warm_active_widget_caches_refreshes_stale_and_skips_fresh():
+    from app.api.v1.endpoints import notifications as notif_ep
+
+    notif_ep._WIDGET_SYNC_CACHE.clear()
+    notif_ep._INFLIGHT_WIDGET_REFRESHES.clear()
+    notif_ep._ACTIVE_WIDGET_CELLS.clear()
+
+    now_ms = time.time() * 1000.0
+    notif_ep._store_widget_entry(
+        {
+            "deviceId": "dev_stale",
+            "latitude": 42.26,
+            "longitude": -83.77,
+            "unitSymbol": "F",
+            "locationName": "Ann Arbor",
+            "timestampMs": now_ms - (10 * 60 * 1000.0),
+            "currentTemp": 40,
+        },
+        client_ip="10.0.0.1",
+    )
+    notif_ep._store_widget_entry(
+        {
+            "deviceId": "dev_fresh",
+            "latitude": 40.71,
+            "longitude": -74.01,
+            "unitSymbol": "F",
+            "locationName": "New York",
+            "timestampMs": now_ms - (2 * 60 * 1000.0),
+            "currentTemp": 55,
+        },
+        client_ip="10.0.0.2",
+    )
+
+    mock_wx = _build_rich_mock_wx(datetime.now(timezone.utc))
+    warmed_coords = []
+
+    async def track_forecast(**kwargs):
+        warmed_coords.append((kwargs["latitude"], kwargs["longitude"]))
+        return mock_wx
+
+    with patch.object(notif_ep.weather_service, "get_forecast", side_effect=track_forecast):
+        stats = await notif_ep.warm_active_widget_caches()
+
+    assert stats["refreshed"] == 1
+    assert stats["skipped"] == 1
+    assert warmed_coords == [(42.26, -83.77)]
+
+
+

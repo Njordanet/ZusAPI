@@ -2,6 +2,15 @@
 
 All notable changes to this service will be documented in this file.
 
+## [v1.11.0] - 2026-11-29
+
+### Proactive Widget Cache Warming, Single-Flight SWR & Full Telemetry Refresh
+- **Proactive Widget Cache Warming & Single-Flight Coalescing**:
+  - Added a background warmer loop that refreshes active widget cells every 6 minutes so widget timelines receive instant fresh responses without waiting on cold upstream fetches.
+  - Added single-flight request coalescing per spatial cell and unit, bounded stale-while-revalidate serving (8m–20m), and `Cache-Control: no-store` headers on `GET /api/v1/notifications/widget-sync` to eliminate concurrent duplicate fetches and client timeout cancellations.
+- **Full Extended Telemetry & 24-Hour Rolling Hourly Payloads**:
+  - Updated background widget snapshot refreshes to recompute live UV index, peak UV hour, wind speed/gusts/direction, AQI/PM2.5, humidity, dew point, visibility/flight category, pressure/trend, and sunrise/sunset alongside 24-hour rolling hourly telemetry.
+
 ## [v1.10.0] - 2026-11-23
 
 ### Hyperlocal Radar Timing, Forecast Precision & Rollback Safety
