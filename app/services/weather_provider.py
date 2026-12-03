@@ -4,7 +4,7 @@ import re
 import statistics
 from collections import OrderedDict
 from datetime import datetime, timezone, timedelta
-from typing import Dict, Any, List, Optional, Tuple
+from typing import Dict, Any, List, Optional, Set, Tuple
 from zoneinfo import ZoneInfo
 import httpx
 from app.config import settings
@@ -21,8 +21,9 @@ from app.models.weather import (
     RadarLocalTelemetry,
 )
 from app.services.db import db_manager, eval_diurnal_bias
-from app.services.station_service import station_service, calc_relative_humidity
+from app.services.station_service import station_service, calc_relative_humidity, parse_metar_wx
 from app.services.doppler_service import doppler_service
+from app.services.lightning_service import lightning_service
 from app.services.http_client import http_pool
 
 
@@ -77,11 +78,18 @@ def calc_wet_bulb_c(temp_c: float, rh_pct: float) -> float:
     return round(tw, 2)
 
 
-def calc_apparent_temp_c(temp_c: float, rh_pct: float, wind_kmh: float) -> float:
+def calc_apparent_temp_c(
+    temp_c: float,
+    rh_pct: float,
+    wind_kmh: float,
+    shortwave_rad_wm2: Optional[float] = None,
+    is_day: Optional[bool] = None,
+) -> float:
     """
     Computes apparent ('feels like') temperature (°C) using NWS Wind Chill in cold/windy
     conditions, Rothfusz Heat Index in hot/humid conditions, and Steadman apparent
-    temperature in moderate regimes, with smooth transitions across boundaries.
+    temperature in moderate regimes, with smooth transitions across boundaries and
+    optional wind-attenuated solar radiation load when zus_accuracy_v3 is enabled.
     """
     t = float(temp_c)
     rh = max(5.0, min(100.0, float(rh_pct)))
@@ -118,23 +126,57 @@ def calc_apparent_temp_c(temp_c: float, rh_pct: float, wind_kmh: float) -> float
         hi_f += ((rh - 85.0) / 10.0) * ((87.0 - t_f) / 5.0)
     heat_index = (hi_f - 32.0) * 5.0 / 9.0
 
+    if not (settings.zus_accuracy_v2 and settings.zus_accuracy_v3):
+        if t <= 8.0:
+            val = wind_chill
+        elif t < 12.0:
+            w = (t - 8.0) / 4.0
+            val = (1.0 - w) * wind_chill + w * steadman
+        elif t >= 28.0 and rh >= 40.0:
+            val = heat_index
+        elif t >= 25.0 and rh >= 40.0:
+            w = (t - 25.0) / 3.0
+            val = (1.0 - w) * steadman + w * heat_index
+        else:
+            val = steadman
+        return round(val, 1)
+
+    # Wave 3: remove RH=40% cliff, add modest warm-regime wind cooling, and add daytime solar load
+    wind_cool = max(-2.5, min(0.0, -0.08 * max(0.0, v_kmh - 8.0)))
+    heat_index_adj = heat_index + wind_cool
+    rh_w = max(0.0, min(1.0, (rh - 30.0) / 20.0))
+    warm_val = (1.0 - rh_w) * steadman + rh_w * heat_index_adj
+
     if t <= 8.0:
         val = wind_chill
     elif t < 12.0:
         w = (t - 8.0) / 4.0
         val = (1.0 - w) * wind_chill + w * steadman
-    elif t >= 28.0 and rh >= 40.0:
-        val = heat_index
-    elif t >= 25.0 and rh >= 40.0:
-        w = (t - 25.0) / 3.0
-        val = (1.0 - w) * steadman + w * heat_index
-    else:
+    elif t <= 24.5:
         val = steadman
+    elif t < 28.5:
+        w = (t - 24.5) / 4.0
+        val = (1.0 - w) * steadman + w * warm_val
+    else:
+        val = warm_val
+
+    if (
+        shortwave_rad_wm2 is not None
+        and float(shortwave_rad_wm2) > 0.0
+        and (is_day is None or is_day)
+    ):
+        solar_boost = min(4.5, 0.0055 * float(shortwave_rad_wm2) / (1.0 + 0.06 * v_kmh))
+        val += solar_boost
 
     return round(val, 1)
 
 
-def calc_snow_liquid_ratio(temp_c: float, precip_type: Optional[str] = None) -> float:
+def calc_snow_liquid_ratio(
+    temp_c: float,
+    precip_type: Optional[str] = None,
+    freezing_level_m: Optional[float] = None,
+    elevation_m: Optional[float] = None,
+) -> float:
     """
     Computes temperature-dependent Kuchera/Cobb Snow-to-Liquid Ratio (SLR).
     ~10:1 near 0°C ramping to ~18:1 at -15°C, and 3:1 for sleet.
@@ -145,6 +187,29 @@ def calc_snow_liquid_ratio(temp_c: float, precip_type: Optional[str] = None) -> 
         return 0.0
 
     t = float(temp_c)
+    if settings.zus_accuracy_v2 and settings.zus_accuracy_v3:
+        if t >= 2.5:
+            return 0.0
+        if t >= 0.5:
+            slr = max(0.0, 8.5 * (2.5 - t) / 2.0)
+        elif t >= -15.0:
+            slr = 10.0 + (8.0 / 15.0) * (-t)
+        elif t >= -25.0:
+            slr = max(14.0, 18.0 - 0.3 * (-t - 15.0))
+        else:
+            slr = 14.0
+
+        if freezing_level_m is not None:
+            fz_agl = float(freezing_level_m) - float(elevation_m or 0.0)
+            if fz_agl > 450.0 and t > -0.5 and slr > 0.0:
+                damp = max(0.55, 1.0 - (fz_agl - 450.0) / 1200.0)
+                slr = min(slr, max(4.0, slr * damp)) if t < 1.5 else max(0.0, slr * damp)
+            elif fz_agl <= 120.0 and t <= -6.0 and slr > 0.0:
+                boost = 1.0 + 0.05 * max(0.0, (120.0 - fz_agl) / 120.0)
+                slr = min(19.0, slr * boost)
+
+        return round(float(slr), 1)
+
     if settings.zus_accuracy_v2 and precip_type == "snow" and t >= 3.0:
         return 0.0
     if t >= 0.5:
@@ -164,12 +229,14 @@ def classify_precip_type(
     wet_bulb_c: Optional[float] = None,
     wmo_code: Optional[int] = None,
     metar_wx: Optional[str] = None,
+    freezing_level_m: Optional[float] = None,
+    elevation_m: Optional[float] = None,
 ) -> str:
     """
     Classifies precipitation phase into 'rain', 'snow', or 'sleet' using:
     - METAR freezing/pellet tokens (FZRA, FZDZ, PL, IC)
     - WMO freezing/pellet codes (56, 57, 66, 67, 77)
-    - Wet-bulb temperature Tw:
+    - Wet-bulb temperature Tw and optional aloft freezing level height:
         Tw <= -0.4°C -> 'snow'
         -0.4°C < Tw <= +0.8°C -> 'sleet'
         Tw > +0.8°C -> 'rain'
@@ -191,13 +258,55 @@ def classify_precip_type(
             wet_bulb_c = float(temp_c)
 
     if wet_bulb_c <= -0.4:
-        return "snow"
+        base_pt = "snow"
     elif wet_bulb_c <= 0.8:
-        return "sleet"
+        base_pt = "sleet"
     else:
         if wmo_code in (71, 73, 75, 85, 86) and temp_c <= 2.0:
-            return "snow"
-        return "rain"
+            base_pt = "snow"
+        else:
+            base_pt = "rain"
+
+    if (
+        settings.zus_accuracy_v2
+        and settings.zus_accuracy_v3
+        and freezing_level_m is not None
+        and metar_wx is None
+        and wmo_code not in (56, 57, 66, 67, 77)
+    ):
+        fz_agl = float(freezing_level_m) - float(elevation_m or 0.0)
+        if fz_agl > 900.0 and wet_bulb_c > -0.8:
+            if fz_agl > 1300.0 and temp_c > 0.5:
+                return "rain"
+            if base_pt != "rain":
+                return "sleet"
+
+    return base_pt
+
+
+def estimate_model_pop_from_qpf(
+    qpf_mm: float,
+    wmo_code: int,
+    prev_qpf: float = 0.0,
+    next_qpf: float = 0.0,
+) -> int:
+    """
+    Estimates calibrated precipitation probability (%) from QPF rate, neighboring-hour
+    precipitation continuity, and WMO code for models that omit native PoP.
+    """
+    q = max(0.0, float(qpf_mm or 0.0))
+    p_prev = max(0.0, float(prev_qpf or 0.0))
+    p_next = max(0.0, float(next_qpf or 0.0))
+    if q <= 0.005:
+        if int(wmo_code or 0) >= 51:
+            return 32
+        neighbor_max = max(p_prev, p_next)
+        if neighbor_max <= 0.005:
+            return 0
+        return min(15, int(round(neighbor_max * 6.0)))
+    eff_qpf = q + 0.10 * (max(0.0, p_prev - q) + max(0.0, p_next - q))
+    raw_prob = 100.0 / (1.0 + math.exp(-2.15 * (math.log1p(eff_qpf * 2.4) - 0.57)))
+    return int(round(min(98.0, max(5.0, raw_prob))))
 
 
 def calc_horizon_bias_scales(lead_hours: float) -> Tuple[float, float]:
@@ -241,6 +350,8 @@ def blend_hourly_precip_and_snow(
     blended_pop: int,
     top_code: int,
     lead_hours: float,
+    freezing_level_m: Optional[float] = None,
+    elevation_m: Optional[float] = None,
 ) -> Tuple[str, float]:
     """
     Compute hourly precip type and snow accumulation inside each individual model
@@ -265,9 +376,19 @@ def blend_hourly_precip_and_snow(
         )
         m_wb = calc_wet_bulb_c(m_temp, m_rh)
         m_pt = classify_precip_type(
-            temp_c=m_temp, rh_pct=float(m_rh), wet_bulb_c=m_wb, wmo_code=m_code
+            temp_c=m_temp,
+            rh_pct=float(m_rh),
+            wet_bulb_c=m_wb,
+            wmo_code=m_code,
+            freezing_level_m=freezing_level_m,
+            elevation_m=elevation_m,
         )
-        m_slr = calc_snow_liquid_ratio(m_temp, m_pt)
+        m_slr = calc_snow_liquid_ratio(
+            m_temp,
+            m_pt,
+            freezing_level_m=freezing_level_m,
+            elevation_m=elevation_m,
+        )
         is_freezing_rain = settings.zus_accuracy_v2 and m_code in (56, 57, 66, 67)
         m_snow_cm = (
             0.0
@@ -306,6 +427,8 @@ def blend_hourly_precip_and_snow(
             rh_pct=float(blended_rh),
             wet_bulb_c=h_wb,
             wmo_code=top_code,
+            freezing_level_m=freezing_level_m,
+            elevation_m=elevation_m,
         )
 
     h_snow_cm = round(blended_snow_cm / total_w, 2) if total_w > 0 else 0.0
@@ -549,10 +672,122 @@ class WeatherProviderService:
         self._cache: OrderedDict[str, Dict[str, Any]] = OrderedDict()
         self._max_cache_entries: int = 512
         self._inflight_locks: Dict[str, asyncio.Lock] = {}
-        self._bg_tasks: set[asyncio.Task] = set()
+        self._nwp_base_cache: OrderedDict[str, Dict[str, Any]] = OrderedDict()
+        self._nwp_base_locks: Dict[str, asyncio.Lock] = {}
+        self._max_nwp_cache_entries: int = 512
+        self._aqi_cache: OrderedDict[str, Dict[str, Any]] = OrderedDict()
+        self._bg_tasks: Set[asyncio.Task] = set()
 
     def _cache_key(self, lat: float, lon: float) -> str:
         return f"{lat:.2f}:{lon:.2f}"
+
+    def _query_lightning_proximity(
+        self, latitude: float, longitude: float
+    ) -> Tuple[Optional[float], Optional[int]]:
+        if not (settings.zus_accuracy_v3 and settings.glm_enabled):
+            return None, None
+        try:
+            _, nearest_strike, recent_strikes = lightning_service.query_nearby(
+                latitude, longitude, radius_km=80.0, window_minutes=60
+            )
+            nearest_km = (
+                round(float(nearest_strike.distanceKm), 1)
+                if nearest_strike is not None
+                else None
+            )
+            return nearest_km, len(recent_strikes)
+        except Exception:
+            return None, None
+
+    async def _get_or_fetch_nwp_base(
+        self,
+        client: httpx.AsyncClient,
+        lat: float,
+        lon: float,
+        include_past_24h: bool = False,
+        bypass_cache: bool = False,
+    ) -> Dict[str, Any]:
+        if not settings.zus_accuracy_v3 or include_past_24h or bypass_cache:
+            return await self._fetch_open_meteo_ensemble(
+                client, lat, lon, include_past_24h=include_past_24h
+            )
+
+        step = max(0.01, float(settings.nwp_cache_grid_deg or 0.04))
+        grid_lat = round(round(lat / step) * step, 4)
+        grid_lon = round(round(lon / step) * step, 4)
+        nwp_key = f"{grid_lat:.4f}:{grid_lon:.4f}"
+        nwp_ttl = int(settings.cache_ttl_seconds * 1.5) if settings.cache_ttl_seconds > 0 else 0
+        now = datetime.now(timezone.utc)
+
+        if nwp_ttl > 0 and nwp_key in self._nwp_base_cache:
+            entry = self._nwp_base_cache[nwp_key]
+            if (now - entry["cached_at"]).total_seconds() < nwp_ttl:
+                self._nwp_base_cache.move_to_end(nwp_key)
+                return entry["data"]
+
+        lock = self._nwp_base_locks.setdefault(nwp_key, asyncio.Lock())
+        if len(self._nwp_base_locks) > self._max_nwp_cache_entries:
+            stale_locks = [
+                lk_key
+                for lk_key, lk_obj in self._nwp_base_locks.items()
+                if lk_key != nwp_key and not lk_obj.locked()
+            ]
+            for lk_key in stale_locks[: len(self._nwp_base_locks) - self._max_nwp_cache_entries]:
+                self._nwp_base_locks.pop(lk_key, None)
+
+        async with lock:
+            now = datetime.now(timezone.utc)
+            if nwp_ttl > 0 and nwp_key in self._nwp_base_cache:
+                entry = self._nwp_base_cache[nwp_key]
+                if (now - entry["cached_at"]).total_seconds() < nwp_ttl:
+                    self._nwp_base_cache.move_to_end(nwp_key)
+                    return entry["data"]
+
+            data = await self._fetch_open_meteo_ensemble(
+                client, grid_lat, grid_lon, include_past_24h=False
+            )
+            if nwp_ttl > 0:
+                self._nwp_base_cache[nwp_key] = {"cached_at": now, "data": data}
+                self._nwp_base_cache.move_to_end(nwp_key)
+                while len(self._nwp_base_cache) > self._max_nwp_cache_entries:
+                    self._nwp_base_cache.popitem(last=False)
+            return data
+
+    async def _get_or_fetch_aqi_tz(
+        self,
+        client: httpx.AsyncClient,
+        lat: float,
+        lon: float,
+        bypass_cache: bool = False,
+    ) -> Tuple[
+        Optional[int],
+        Optional[float],
+        Optional[float],
+        str,
+        int,
+        Optional[float],
+        Optional[float],
+        Optional[float],
+    ]:
+        if not settings.zus_accuracy_v3 or bypass_cache:
+            return await self._fetch_air_quality_and_tz(client, lat, lon)
+
+        aqi_key = f"{round(round(lat / 0.05) * 0.05, 4):.4f}:{round(round(lon / 0.05) * 0.05, 4):.4f}"
+        ttl = min(600, max(0, int(settings.cache_ttl_seconds)))
+        now = datetime.now(timezone.utc)
+        if ttl > 0 and aqi_key in self._aqi_cache:
+            entry = self._aqi_cache[aqi_key]
+            if (now - entry["cached_at"]).total_seconds() < ttl:
+                self._aqi_cache.move_to_end(aqi_key)
+                return entry["data"]
+
+        data = await self._fetch_air_quality_and_tz(client, lat, lon)
+        if ttl > 0:
+            self._aqi_cache[aqi_key] = {"cached_at": now, "data": data}
+            self._aqi_cache.move_to_end(aqi_key)
+            while len(self._aqi_cache) > self._max_nwp_cache_entries:
+                self._aqi_cache.popitem(last=False)
+        return data
 
     async def _fetch_open_meteo_ensemble(
         self,
@@ -749,6 +984,9 @@ class WeatherProviderService:
         radar_raw_mmhr: Optional[float],
         obs_precip_checked: bool = True,
         consensus_hours: Optional[List[Dict[str, Any]]] = None,
+        ground_truth_dewpoint_c: Optional[float] = None,
+        ground_truth_wind_dir: Optional[int] = None,
+        obs_has_precip_gauge: bool = False,
     ) -> None:
         try:
             if past_hourly_temps or settings.zus_accuracy_v2:
@@ -756,9 +994,33 @@ class WeatherProviderService:
                     cell_id=cell_id,
                     past_hourly_temps=({} if settings.zus_accuracy_v2 else past_hourly_temps),
                 )
+            verify_streams = model_hourly_streams
+            if settings.zus_accuracy_v3:
+                verify_streams = {}
+                for m_name, s_list in model_hourly_streams.items():
+                    mapped_hours: List[Optional[Dict[str, Any]]] = []
+                    for pt in s_list:
+                        if pt is None:
+                            mapped_hours.append(None)
+                        elif pt.get("precip_prob") is None:
+                            est_p = (
+                                pt.get("precip_prob_est")
+                                if pt.get("precip_prob_est") is not None
+                                else pt.get("est_precip_prob")
+                            )
+                            if est_p is not None:
+                                pt_copy = dict(pt)
+                                pt_copy["precip_prob"] = int(est_p)
+                                mapped_hours.append(pt_copy)
+                            else:
+                                mapped_hours.append(pt)
+                        else:
+                            mapped_hours.append(pt)
+                    verify_streams[m_name] = mapped_hours
+
             await db_manager.save_forecast_snapshots_and_verify(
                 cell_id=cell_id,
-                model_forecasts=model_hourly_streams,
+                model_forecasts=verify_streams,
                 ground_truth_temp_c=ground_truth_temp,
                 ground_truth_precip_active=ground_truth_precip_active,
                 ground_truth_wind_kmh=ground_truth_wind,
@@ -766,6 +1028,9 @@ class WeatherProviderService:
                 radar_raw_mmhr=radar_raw_mmhr,
                 obs_precip_checked=obs_precip_checked,
                 consensus_hours=consensus_hours,
+                ground_truth_dewpoint_c=ground_truth_dewpoint_c,
+                ground_truth_wind_dir=ground_truth_wind_dir,
+                obs_has_precip_gauge=obs_has_precip_gauge,
             )
         except Exception as e:
             print(f"⚠️ Async RLS verification warning for cell {cell_id}: {e}")
@@ -776,25 +1041,51 @@ class WeatherProviderService:
         doppler: Optional[RadarLocalTelemetry] = None,
         station_composite: Optional[Dict[str, Any]] = None,
         radar_zr_factor: float = 1.0,
+        precip_type: Optional[str] = None,
     ) -> NowcastSummary:
         minutely = raw_data.get("minutely_15", {})
         m15_times = minutely.get("time") or []
         precips = minutely.get("precipitation") or minutely.get("precipitation_best_match") or []
 
-        # When past_hours=24 is set on Open-Meteo, minutely_15 starts 24h in the past (idx 96 = now)
-        now_cutoff_str = (datetime.now(timezone.utc) - timedelta(minutes=15)).strftime("%Y-%m-%dT%H:%M")
-        m15_start_idx = 0
+        now_utc = datetime.now(timezone.utc)
+        parsed_m15: List[Tuple[datetime, float]] = []
         for i, t_str in enumerate(m15_times):
-            if t_str >= now_cutoff_str:
-                m15_start_idx = i
-                break
+            try:
+                dt_m = datetime.strptime(str(t_str)[:16], "%Y-%m-%dT%H:%M").replace(tzinfo=timezone.utc)
+            except Exception:
+                continue
+            p_raw = precips[i] if i < len(precips) else None
+            rate = max(0.0, float(p_raw) * 4.0) if p_raw is not None else 0.0
+            parsed_m15.append((dt_m, rate))
 
-        # Extract 5 15-minute NWP checkpoints (0, 15, 30, 45, 60m) in mm/hr
-        m15_rates: List[float] = []
-        for idx in range(5):
-            p_idx = m15_start_idx + idx
-            val = float(precips[p_idx]) * 4.0 if (p_idx < len(precips) and precips[p_idx] is not None) else 0.0
-            m15_rates.append(max(0.0, val))
+        # Interpolate NWP 15-min precipitation onto exact wall-clock minute offsets (0..60m)
+        nwp_rates_61: List[float] = [0.0] * 61
+        if parsed_m15:
+            anchor_utc = (
+                parsed_m15[0][0]
+                if parsed_m15[0][0] >= now_utc - timedelta(seconds=60)
+                else now_utc
+            )
+            k_ptr = 0
+            n_m15 = len(parsed_m15)
+            for t_min in range(61):
+                target_dt = anchor_utc + timedelta(minutes=t_min)
+                if target_dt <= parsed_m15[0][0]:
+                    nwp_rates_61[t_min] = parsed_m15[0][1]
+                elif target_dt >= parsed_m15[-1][0]:
+                    nwp_rates_61[t_min] = parsed_m15[-1][1]
+                else:
+                    while k_ptr + 1 < n_m15 and parsed_m15[k_ptr + 1][0] < target_dt:
+                        k_ptr += 1
+                    t_left, r_left = parsed_m15[k_ptr]
+                    t_right, r_right = parsed_m15[min(k_ptr + 1, n_m15 - 1)]
+                    span_sec = (t_right - t_left).total_seconds()
+                    if span_sec > 0:
+                        frac = max(0.0, min(1.0, (target_dt - t_left).total_seconds() / span_sec))
+                        mu = (1.0 - math.cos(frac * math.pi)) / 2.0
+                        nwp_rates_61[t_min] = r_left * (1.0 - mu) + r_right * mu
+                    else:
+                        nwp_rates_61[t_min] = r_left
 
         # Ground-truth METAR precipitation rate (if a local station within 25km reports active rain/drizzle/snow)
         station_mmhr = (
@@ -814,10 +1105,7 @@ class WeatherProviderService:
 
         fused_61: List[float] = []
         for t_min in range(61):
-            seg = min(3, t_min // 15)
-            frac = (t_min - seg * 15) / 15.0
-            mu = (1.0 - math.cos(frac * math.pi)) / 2.0
-            nwp_mmhr = m15_rates[seg] * (1.0 - mu) + m15_rates[seg + 1] * mu
+            nwp_mmhr = nwp_rates_61[t_min]
 
             rad_mmhr = raw_61[t_min]
             # Assimilate sub-beam surface METAR precipitation over the first 20 minutes with exponential decay
@@ -826,8 +1114,14 @@ class WeatherProviderService:
                 rad_mmhr = max(rad_mmhr, round(station_mmhr * st_decay, 2))
 
             if has_conus_doppler:
-                if station_checked_dry and nwp_mmhr < 0.08 and (not doppler or doppler.currentDbz < 22.0):
-                    # Nearby METAR station & NWP both report dry; suppress weak uncorroborated radar clutter/virga
+                if (
+                    station_checked_dry
+                    and t_min <= 12
+                    and rad_mmhr < 0.8
+                    and nwp_mmhr < 0.08
+                    and (not doppler or doppler.currentDbz < 22.0)
+                ):
+                    # Nearby METAR station & NWP both report dry; suppress weak near-field radar clutter/virga
                     blended = rad_mmhr * 0.35 if rad_mmhr >= 0.35 else 0.0
                 elif settings.zus_accuracy_v2:
                     # Convex radar->NWP handoff: radar dominates early minutes (90%), transitioning smoothly toward NWP by 60m (55%)
@@ -841,13 +1135,23 @@ class WeatherProviderService:
                 blended = max(rad_mmhr, nwp_mmhr)
             fused_61.append(round(blended, 2) if blended >= 0.04 else 0.0)
 
+        eff_pt = (
+            (precip_type or (doppler.radarPrecipPhase if doppler else None) or "rain")
+            .lower()
+            .strip()
+        )
         if doppler:
             doppler.minuteByMinuteRates = fused_61
             doppler.minuteRates60m = [fused_61[t] for t in range(0, 61, 5)]
             if (doppler.inConusGrid or station_mmhr > 0.0) and station_mmhr > 0.0 and doppler.currentDbz < 18.0:
                 doppler.currentDbz = 19.5 if station_mmhr >= 1.0 else 15.0
                 doppler.precipRateMmHr = max(doppler.precipRateMmHr, station_mmhr)
-                doppler.intensityCategory = "Light Rain" if station_mmhr >= 0.8 else "Light Drizzle"
+                if eff_pt == "snow":
+                    doppler.intensityCategory = "Light Snow"
+                elif eff_pt == "sleet":
+                    doppler.intensityCategory = "Wintry Mix"
+                else:
+                    doppler.intensityCategory = "Light Rain" if station_mmhr >= 0.8 else "Light Drizzle"
 
         points: List[NowcastPoint] = []
         has_dop_probs = bool(
@@ -876,7 +1180,7 @@ class WeatherProviderService:
         if doppler and abs(doppler.echoTrendDbzPer10m) >= 1.5:
             trend_tag = ", intensifying" if doppler.echoTrendDbzPer10m > 0 else ", weakening"
 
-        # Dark Sky 1-Minute Precision Summary Generator
+        # 1-Minute Precision Summary Generator
         wet_threshold = 0.12
         if max_precip < 0.08:
             if doppler and doppler.nearestEchoKm is not None and doppler.nearestEchoKm <= 35.0:
@@ -894,9 +1198,16 @@ class WeatherProviderService:
                 if all(v < 0.08 for v in window):
                     stop_min = m_i
                     break
-            intensity_word = (
-                "Heavy rain" if fused_61[0] >= 4.0 else ("Moderate rain" if fused_61[0] >= 1.5 else "Light rain")
-            )
+            if eff_pt == "snow":
+                intensity_word = (
+                    "Heavy snow" if fused_61[0] >= 3.0 else ("Moderate snow" if fused_61[0] >= 1.0 else "Light snow")
+                )
+            elif eff_pt == "sleet":
+                intensity_word = "Heavy wintry mix" if fused_61[0] >= 3.5 else "Wintry mix"
+            else:
+                intensity_word = (
+                    "Heavy rain" if fused_61[0] >= 4.0 else ("Moderate rain" if fused_61[0] >= 1.5 else "Light rain")
+                )
             if stop_min is not None:
                 summary_text = (
                     f"{intensity_word}{dbz_tag} ({fused_61[0]:.1f} mm/hr) — stopping in {stop_min} min."
@@ -920,9 +1231,16 @@ class WeatherProviderService:
                     ),
                     None,
                 )
-                intensity_word = (
-                    "Heavy rain" if max_precip >= 4.0 else ("Rain" if max_precip >= 1.2 else "Light rain")
-                )
+                if eff_pt == "snow":
+                    intensity_word = (
+                        "Heavy snow" if max_precip >= 3.0 else ("Snow" if max_precip >= 1.0 else "Light snow")
+                    )
+                elif eff_pt == "sleet":
+                    intensity_word = "Heavy wintry mix" if max_precip >= 3.5 else "Wintry mix"
+                else:
+                    intensity_word = (
+                        "Heavy rain" if max_precip >= 4.0 else ("Rain" if max_precip >= 1.2 else "Light rain")
+                    )
                 if stop_after_start is not None:
                     duration_m = stop_after_start - start_min
                     summary_text = (
@@ -935,7 +1253,12 @@ class WeatherProviderService:
                         f"(peaking at {max_precip:.1f} mm/hr in {peak_min} min{trend_tag})."
                     )
             else:
-                summary_text = "Light mist or drizzle in the vicinity over the next hour."
+                if eff_pt == "snow":
+                    summary_text = "Light snow or flurries in the vicinity over the next hour."
+                elif eff_pt == "sleet":
+                    summary_text = "Light wintry mix in the vicinity over the next hour."
+                else:
+                    summary_text = "Light mist or drizzle in the vicinity over the next hour."
 
         source_label = (
             "Züs 1km CONUS Lagrangian Doppler (1-Min Sub-Pixel) + ASOS/HRRR"
@@ -997,11 +1320,14 @@ class WeatherProviderService:
         est_rh_now = calc_relative_humidity(est_temp_now, est_dewp_now)
         est_wmo_now = int(station_composite["wx_wmo"]) if (station_composite and station_composite.get("wx_wmo")) else (h0.wmoCode if h0 else 0)
         est_wx_now = station_composite.get("wx_string") if station_composite else None
+        est_flh_now = h0.freezingLevelMeters if h0 else current_model.freezingLevelMeters
         est_pt_now = classify_precip_type(
             temp_c=est_temp_now,
             rh_pct=float(est_rh_now),
             wmo_code=est_wmo_now,
             metar_wx=est_wx_now,
+            freezing_level_m=est_flh_now,
+            elevation_m=current_model.elevationMeters,
         )
         est_cape_now = float(h0.capeJkg if (h0 and h0.capeJkg is not None) else (current_model.capeJkg or 0.0))
         doppler_telemetry = await doppler_service.get_point_telemetry(
@@ -1022,6 +1348,7 @@ class WeatherProviderService:
             doppler_telemetry,
             station_composite,
             radar_zr_factor=radar_zr_factor,
+            precip_type=est_pt_now,
         )
 
         ensemble_temp = h0.temperature if h0 else current_model.temperature
@@ -1117,7 +1444,10 @@ class WeatherProviderService:
             wet_bulb_c=curr_wb,
             wmo_code=observed_wmo,
             metar_wx=current_model.localStationWx,
+            freezing_level_m=est_flh_now,
+            elevation_m=current_model.elevationMeters,
         )
+        nearest_lgt_km, lgt_1h = self._query_lightning_proximity(latitude, longitude)
 
         current_model.temperature = final_temp
         current_model.feelsLike = final_feels
@@ -1138,6 +1468,9 @@ class WeatherProviderService:
         current_model.precipType = curr_pt
         current_model.nowcastSummary = nowcast_obj.summaryText
         current_model.timestamp = now
+        if settings.zus_accuracy_v3 and settings.glm_enabled:
+            current_model.nearestLightningKm = nearest_lgt_km
+            current_model.lightningStrikes1h = lgt_1h
         if us_aqi is not None:
             current_model.usAqi = us_aqi
             current_model.aqiCategory = classify_aqi(us_aqi)
@@ -1317,11 +1650,17 @@ class WeatherProviderService:
         elev_val = (hourly_props.get("elevation") or {}).get("value")
         target_elevation = float(elev_val) if elev_val is not None else 0.0
         if target_elevation > 5.0 and nearby_stations:
-            nearby_stations, station_composite = await station_service.fetch_nearby_stations(
-                lat=latitude,
-                lon=longitude,
-                target_elev_m=target_elevation,
+            recomputed = station_service.recompute_for_elevation(
+                latitude, longitude, target_elevation
             )
+            if recomputed is not None:
+                nearby_stations, station_composite = recomputed
+            else:
+                nearby_stations, station_composite = await station_service.fetch_nearby_stations(
+                    lat=latitude,
+                    lon=longitude,
+                    target_elev_m=target_elevation,
+                )
 
         now_hour_utc = now.replace(minute=0, second=0, microsecond=0)
         parsed_periods: List[Tuple[datetime, Dict[str, Any]]] = []
@@ -1608,17 +1947,31 @@ class WeatherProviderService:
         longitude: float,
     ) -> WeatherResponse:
         """
-        O(1) RAM refresh of dopplerTelemetry and nowcast on cached responses so
-        minute-by-minute radar timing never lags behind the 2-minute MRMS ingest.
+        O(1) RAM refresh of dopplerTelemetry, nowcast, hour pruning, timestamp, and GLM lightning
+        on cached responses so live timing never lags behind MRMS/GLM ingest.
         """
         if not settings.zus_accuracy_v2:
             return response
         key = self._cache_key(latitude, longitude)
         entry = self._cache.get(key) or {}
+        now = datetime.now(timezone.utc)
+        now_hour = now.replace(minute=0, second=0, microsecond=0)
+
+        hourly_list = response.hourly
+        if settings.zus_accuracy_v3 and hourly_list:
+            pruned_hourly = [
+                h
+                for h in hourly_list
+                if (h.time.astimezone(timezone.utc) if h.time.tzinfo else h.time.replace(tzinfo=timezone.utc))
+                >= now_hour
+            ]
+            if pruned_hourly and len(pruned_hourly) != len(hourly_list):
+                hourly_list = pruned_hourly
+
         cur = response.current
-        h0 = response.hourly[0] if response.hourly else None
+        h0 = hourly_list[0] if hourly_list else None
         st_checked = bool(cur.localStationName and (cur.localStationDistanceKm or 99.0) <= 35.0)
-        st_wet = bool(cur.localStationWx)
+        st_wet = bool(cur.localStationWx and parse_metar_wx(cur.localStationWx)[0] is not None)
         nwp_precip = bool(
             h0
             and (
@@ -1643,6 +1996,16 @@ class WeatherProviderService:
                 cape_jkg=cur.capeJkg,
             )
         except Exception:
+            if settings.zus_accuracy_v3:
+                nearest_lgt_km, lgt_1h = self._query_lightning_proximity(latitude, longitude)
+                cur_fallback_updates: Dict[str, Any] = {"timestamp": now}
+                if settings.glm_enabled:
+                    cur_fallback_updates["nearestLightningKm"] = nearest_lgt_km
+                    cur_fallback_updates["lightningStrikes1h"] = lgt_1h
+                resp_updates_fb: Dict[str, Any] = {"current": cur.model_copy(update=cur_fallback_updates)}
+                if hourly_list is not response.hourly:
+                    resp_updates_fb["hourly"] = hourly_list
+                return response.model_copy(update=resp_updates_fb)
             return response
 
         raw_m15 = entry.get("raw_m15")
@@ -1653,11 +2016,18 @@ class WeatherProviderService:
                 fresh_doppler,
                 st_comp,
                 radar_zr_factor=radar_zr,
+                precip_type=cur.precipType,
             )
         else:
             fresh_nowcast = response.nowcast
 
         cur_updates: Dict[str, Any] = {}
+        if settings.zus_accuracy_v3:
+            cur_updates["timestamp"] = now
+            if settings.glm_enabled:
+                nearest_lgt_km, lgt_1h = self._query_lightning_proximity(latitude, longitude)
+                cur_updates["nearestLightningKm"] = nearest_lgt_km
+                cur_updates["lightningStrikes1h"] = lgt_1h
         if fresh_nowcast and fresh_nowcast.summaryText:
             cur_updates["nowcastSummary"] = fresh_nowcast.summaryText
         if fresh_nowcast and fresh_nowcast.points:
@@ -1670,13 +2040,51 @@ class WeatherProviderService:
                 2,
             )
         updated_cur = cur.model_copy(update=cur_updates) if cur_updates else cur
-        return response.model_copy(
-            update={
-                "current": updated_cur,
-                "dopplerTelemetry": fresh_doppler,
-                "nowcast": fresh_nowcast,
-            }
-        )
+        resp_updates: Dict[str, Any] = {
+            "current": updated_cur,
+            "dopplerTelemetry": fresh_doppler,
+            "nowcast": fresh_nowcast,
+        }
+        if hourly_list is not response.hourly:
+            resp_updates["hourly"] = hourly_list
+        return response.model_copy(update=resp_updates)
+
+    async def _serve_cached_response(
+        self,
+        entry: Dict[str, Any],
+        latitude: float,
+        longitude: float,
+        city_name: str,
+        now: datetime,
+    ) -> WeatherResponse:
+        response: WeatherResponse = entry["data"]
+        if settings.zus_accuracy_v2:
+            response = await self.refresh_live_doppler_on_response(response, latitude, longitude)
+
+        resp_updates: Dict[str, Any] = {"cached": True}
+        cur_updates: Dict[str, Any] = {}
+        if settings.zus_accuracy_v3:
+            now_hour = now.replace(minute=0, second=0, microsecond=0)
+            if response.hourly:
+                future_hourly = [
+                    h
+                    for h in response.hourly
+                    if (h.time.astimezone(timezone.utc) if h.time.tzinfo else h.time.replace(tzinfo=timezone.utc))
+                    >= now_hour
+                ]
+                if future_hourly and len(future_hourly) != len(response.hourly):
+                    resp_updates["hourly"] = future_hourly
+            cur_updates["timestamp"] = now
+            if settings.glm_enabled:
+                nearest_lgt_km, lgt_1h = self._query_lightning_proximity(latitude, longitude)
+                cur_updates["nearestLightningKm"] = nearest_lgt_km
+                cur_updates["lightningStrikes1h"] = lgt_1h
+
+        if not self._is_generic_city_name(city_name) and response.current.cityName != city_name:
+            cur_updates["cityName"] = city_name
+        if cur_updates:
+            resp_updates["current"] = response.current.model_copy(update=cur_updates)
+        return response.model_copy(update=resp_updates)
 
     async def get_forecast(
         self,
@@ -1693,13 +2101,7 @@ class WeatherProviderService:
             entry = self._cache[key]
             if (now - entry["cached_at"]).total_seconds() < settings.cache_ttl_seconds:
                 self._cache.move_to_end(key)
-                response: WeatherResponse = entry["data"]
-                if settings.zus_accuracy_v2:
-                    response = await self.refresh_live_doppler_on_response(response, latitude, longitude)
-                if not self._is_generic_city_name(city_name) and response.current.cityName != city_name:
-                    cur_copy = response.current.model_copy(update={"cityName": city_name})
-                    return response.model_copy(update={"cached": True, "current": cur_copy})
-                return response.model_copy(update={"cached": True})
+                return await self._serve_cached_response(entry, latitude, longitude, city_name, now)
 
         lock = self._inflight_locks.setdefault(key, asyncio.Lock())
         if len(self._inflight_locks) > self._max_cache_entries:
@@ -1718,13 +2120,7 @@ class WeatherProviderService:
                 entry = self._cache[key]
                 if (now - entry["cached_at"]).total_seconds() < settings.cache_ttl_seconds:
                     self._cache.move_to_end(key)
-                    response = entry["data"]
-                    if settings.zus_accuracy_v2:
-                        response = await self.refresh_live_doppler_on_response(response, latitude, longitude)
-                    if not self._is_generic_city_name(city_name) and response.current.cityName != city_name:
-                        cur_copy = response.current.model_copy(update={"cityName": city_name})
-                        return response.model_copy(update={"cached": True, "current": cur_copy})
-                    return response.model_copy(update={"cached": True})
+                    return await self._serve_cached_response(entry, latitude, longitude, city_name, now)
 
             is_us = db_manager.is_us_region(latitude, longitude)
             in_conus = db_manager.is_conus_region(latitude, longitude)
@@ -1743,15 +2139,21 @@ class WeatherProviderService:
 
             async def _safe_ensemble() -> Tuple[Optional[Dict[str, Any]], Optional[Exception]]:
                 try:
-                    data = await self._fetch_open_meteo_ensemble(
-                        client, latitude, longitude, include_past_24h=need_past_24h
+                    data = await self._get_or_fetch_nwp_base(
+                        client,
+                        latitude,
+                        longitude,
+                        include_past_24h=need_past_24h,
+                        bypass_cache=bypass_cache,
                     )
                     return data, None
                 except Exception as exc:
                     return None, exc
 
             ensemble_task = _safe_ensemble()
-            aqi_task = self._fetch_air_quality_and_tz(client, latitude, longitude)
+            aqi_task = self._get_or_fetch_aqi_tz(
+                client, latitude, longitude, bypass_cache=bypass_cache
+            )
             alerts_task = self._fetch_nws_polygon_alerts(client, latitude, longitude)
             stations_task = station_service.fetch_nearby_stations(
                 lat=latitude, lon=longitude, target_elev_m=0.0
@@ -1839,11 +2241,41 @@ class WeatherProviderService:
                     pass
                 if nearby_stations:
                     # Re-normalize station lapse-rate adjustment in-memory (<0.05ms via cached sector)
-                    nearby_stations, station_composite = await station_service.fetch_nearby_stations(
-                        lat=latitude,
-                        lon=longitude,
-                        target_elev_m=target_elevation,
+                    cur_raw_tmp = raw_data.get("current") or {}
+                    cur_is_day_tmp = (
+                        bool(int(cur_raw_tmp["is_day"]))
+                        if cur_raw_tmp.get("is_day") is not None
+                        else None
                     )
+                    cur_cc_tmp = (
+                        float(cur_raw_tmp["cloud_cover"])
+                        if cur_raw_tmp.get("cloud_cover") is not None
+                        else None
+                    )
+                    cur_wnd_tmp = (
+                        float(cur_raw_tmp["wind_speed_10m"])
+                        if cur_raw_tmp.get("wind_speed_10m") is not None
+                        else None
+                    )
+                    recomputed = station_service.recompute_for_elevation(
+                        latitude,
+                        longitude,
+                        target_elevation,
+                        is_day=cur_is_day_tmp,
+                        cloud_cover=cur_cc_tmp,
+                        wind_kmh=cur_wnd_tmp,
+                    )
+                    if recomputed is not None:
+                        nearby_stations, station_composite = recomputed
+                    else:
+                        nearby_stations, station_composite = await station_service.fetch_nearby_stations(
+                            lat=latitude,
+                            lon=longitude,
+                            target_elev_m=target_elevation,
+                            is_day=cur_is_day_tmp,
+                            cloud_cover=cur_cc_tmp,
+                            wind_kmh=cur_wnd_tmp,
+                        )
 
             # 2. Extract individual model hourly streams from Open-Meteo Multi-Model payload
             hourly_raw = raw_data.get("hourly", {})
@@ -1985,13 +2417,37 @@ class WeatherProviderService:
                         if (idx < len(p_arr) and p_arr[idx] is not None)
                         else (None if settings.zus_accuracy_v2 else 0)
                     )
+                    pr_mm_val = float(pr_arr[idx]) if idx < len(pr_arr) and pr_arr[idx] is not None else 0.0
+                    prev_pr_val = (
+                        float(pr_arr[idx - 1])
+                        if (idx - 1 >= 0 and idx - 1 < len(pr_arr) and pr_arr[idx - 1] is not None)
+                        else 0.0
+                    )
+                    next_pr_val = (
+                        float(pr_arr[idx + 1])
+                        if (idx + 1 < len(pr_arr) and pr_arr[idx + 1] is not None)
+                        else 0.0
+                    )
+                    wmo_val = int(c_arr[idx]) if idx < len(c_arr) and c_arr[idx] is not None else 0
+                    est_pop = (
+                        int(pop_raw)
+                        if pop_raw is not None
+                        else estimate_model_pop_from_qpf(
+                            pr_mm_val,
+                            wmo_val,
+                            prev_qpf=prev_pr_val,
+                            next_qpf=next_pr_val,
+                        )
+                    )
                     stream.append(
                         {
                             "time": base_hour_utc + timedelta(hours=offset),
                             "temp_c": float(temp_val),
                             "feels_c": float(fl_arr[idx]) if idx < len(fl_arr) and fl_arr[idx] is not None else float(temp_val),
                             "precip_prob": pop_raw,
-                            "precip_mm": float(pr_arr[idx]) if idx < len(pr_arr) and pr_arr[idx] is not None else 0.0,
+                            "est_precip_prob": est_pop,
+                            "precip_prob_est": est_pop,
+                            "precip_mm": pr_mm_val,
                             "wind_kmh": w_val,
                             "wind_dir": float(wdir_arr[idx]) if idx < len(wdir_arr) and wdir_arr[idx] is not None else None,
                             "gust_kmh": float(wg_arr[idx]) if idx < len(wg_arr) and wg_arr[idx] is not None else round(w_val * 1.3, 1),
@@ -2002,7 +2458,7 @@ class WeatherProviderService:
                             "vis_km": round(float(vis_arr[idx]) / 1000.0, 2) if idx < len(vis_arr) and vis_arr[idx] is not None else None,
                             "press_hpa": float(pr_msl_arr[idx]) if idx < len(pr_msl_arr) and pr_msl_arr[idx] is not None else None,
                             "cape_jkg": float(cape_arr[idx]) if idx < len(cape_arr) and cape_arr[idx] is not None else None,
-                            "wmo_code": int(c_arr[idx]) if idx < len(c_arr) and c_arr[idx] is not None else 0,
+                            "wmo_code": wmo_val,
                         }
                     )
                 if any(pt is not None for pt in stream):
@@ -2056,11 +2512,18 @@ class WeatherProviderService:
                 else int(current_raw.get("weather_code") or 0)
             )
             est_wx_now = station_composite.get("wx_string") if station_composite else None
+            est_flh_now = (
+                round(float(flh_hourly_arr[start_idx]), 0)
+                if (start_idx < len(flh_hourly_arr) and flh_hourly_arr[start_idx] is not None)
+                else None
+            )
             est_pt_now = classify_precip_type(
                 temp_c=est_temp_now,
                 rh_pct=float(est_rh_now),
                 wmo_code=est_wmo_now,
                 metar_wx=est_wx_now,
+                freezing_level_m=est_flh_now,
+                elevation_m=target_elevation,
             )
             est_cape_now = float(
                 current_raw.get("cape")
@@ -2108,6 +2571,27 @@ class WeatherProviderService:
                 if (station_composite and station_composite.get("wind_kmh") is not None and station_composite["closest_distance_km"] <= 45.0)
                 else None
             )
+            ground_truth_dewpoint_c = (
+                float(station_composite["dewpoint_c"])
+                if (
+                    station_composite
+                    and station_composite.get("dewpoint_c") is not None
+                    and station_composite["closest_distance_km"] <= 45.0
+                )
+                else None
+            )
+            ground_truth_wind_dir = (
+                int(round(float(station_composite["wind_dir"]))) % 360
+                if (
+                    station_composite
+                    and station_composite.get("wind_dir") is not None
+                    and station_composite["closest_distance_km"] <= 45.0
+                )
+                else None
+            )
+            obs_has_precip_gauge = bool(
+                station_composite and station_composite.get("has_precip_gauge")
+            )
             ground_truth_precip_mmhr = (
                 float(station_composite.get("precip_mmhr") or 0.0)
                 if (station_composite and station_composite["closest_distance_km"] <= 35.0)
@@ -2142,6 +2626,9 @@ class WeatherProviderService:
                     ground_truth_precip_mmhr=ground_truth_precip_mmhr,
                     radar_raw_mmhr=radar_raw_mmhr,
                     obs_precip_checked=obs_precip_checked,
+                    ground_truth_dewpoint_c=ground_truth_dewpoint_c,
+                    ground_truth_wind_dir=ground_truth_wind_dir,
+                    obs_has_precip_gauge=obs_has_precip_gauge,
                 )
                 db_weights = await db_manager.get_model_weights(cell_id, latitude, longitude)
             else:
@@ -2156,6 +2643,9 @@ class WeatherProviderService:
                         ground_truth_precip_mmhr=ground_truth_precip_mmhr,
                         radar_raw_mmhr=radar_raw_mmhr,
                         obs_precip_checked=obs_precip_checked,
+                        ground_truth_dewpoint_c=ground_truth_dewpoint_c,
+                        ground_truth_wind_dir=ground_truth_wind_dir,
+                        obs_has_precip_gauge=obs_has_precip_gauge,
                     )
                 )
                 self._bg_tasks.add(bg_task)
@@ -2166,6 +2656,7 @@ class WeatherProviderService:
                 doppler_telemetry,
                 station_composite,
                 radar_zr_factor=float(rls_meta.get("radar_zr_factor") or 1.0),
+                precip_type=est_pt_now,
             )
 
             # 5. Prepare RLS horizon weights & learned Diurnal Harmonic MOS bias
@@ -2192,7 +2683,11 @@ class WeatherProviderService:
                     m_cur_pop = (
                         int(m_stream0["precip_prob"])
                         if (m_stream0 and m_stream0.get("precip_prob") is not None)
-                        else None
+                        else (
+                            int(m_stream0["est_precip_prob"])
+                            if (settings.zus_accuracy_v3 and m_stream0 and m_stream0.get("est_precip_prob") is not None)
+                            else None
+                        )
                     )
                     m_cur_wind = round(max(0.0, float(m_stream0.get("wind_kmh", 0.0)) - m_wind_bias), 1) if m_stream0 else None
                     model_weight_details.append(
@@ -2251,7 +2746,11 @@ class WeatherProviderService:
                             currentPrecipProb=(
                                 int(m_stream0["precip_prob"])
                                 if (m_stream0 and m_stream0.get("precip_prob") is not None)
-                                else None
+                                else (
+                                    int(m_stream0["est_precip_prob"])
+                                    if (settings.zus_accuracy_v3 and m_stream0 and m_stream0.get("est_precip_prob") is not None)
+                                    else None
+                                )
                             ),
                             currentWindKmh=round(float(m_stream0.get("wind_kmh", 0.0)), 1) if m_stream0 else None,
                         )
@@ -2298,6 +2797,7 @@ class WeatherProviderService:
                 blended_fl = 0.0
                 blended_p = 0.0
                 pop_w_total = 0.0
+                wet_qpf_w = 0.0
                 blended_pr_mm = 0.0
                 qpf_w_total = 0.0
                 blended_wind = 0.0
@@ -2390,7 +2890,25 @@ class WeatherProviderService:
 
                         blended_t += bias_corrected_t * w
                         blended_fl += bias_corrected_fl * w
-                        if pop_raw is not None:
+                        if settings.zus_accuracy_v2 and settings.zus_accuracy_v3:
+                            if pop_raw is not None:
+                                eff_pop = int(pop_raw)
+                                pop_entry_w = w_pop
+                            else:
+                                est_p_val = pt.get("est_precip_prob")
+                                eff_pop = (
+                                    int(est_p_val)
+                                    if est_p_val is not None
+                                    else estimate_model_pop_from_qpf(pr_mm_val, code)
+                                )
+                                pop_entry_w = 0.75 * w_pop
+                            blended_p += eff_pop * pop_entry_w
+                            pop_w_total += pop_entry_w
+                            hour_pops.append(eff_pop)
+                            entry_pop = eff_pop
+                            if pr_mm_val >= 0.1:
+                                wet_qpf_w += w_qpf
+                        elif pop_raw is not None:
                             pop_int = int(pop_raw)
                             blended_p += pop_int * w_pop
                             pop_w_total += w_pop
@@ -2476,8 +2994,24 @@ class WeatherProviderService:
                 if total_w > 0:
                     final_h_temp = round(blended_t / total_w, 1)
                     final_h_feels = round(blended_fl / total_w, 1)
-                    final_h_precip = int(round(blended_p / pop_w_total)) if pop_w_total > 0 else 0
                     final_h_pr_mm = round(blended_pr_mm / qpf_w_total, 2) if qpf_w_total > 0 else 0.0
+                    base_pop = (blended_p / pop_w_total) if pop_w_total > 0 else 0.0
+                    if settings.zus_accuracy_v2 and settings.zus_accuracy_v3 and qpf_w_total > 0:
+                        wet_agree_frac = wet_qpf_w / qpf_w_total
+                        wet_agree_prob = min(
+                            92.0,
+                            80.0 * wet_agree_frac
+                            + 12.0 * max(0.0, min(1.0, (final_h_pr_mm - 1.0) / 3.0)) * wet_agree_frac,
+                        )
+                        emos_pop = 0.82 * base_pop + 0.18 * wet_agree_prob
+                        if len(hour_pops) >= 2:
+                            pop_std = statistics.pstdev(hour_pops)
+                            if pop_std > 20.0:
+                                damp_shift = min(12.0, 0.25 * (pop_std - 20.0)) * ((emos_pop - 35.0) / 65.0)
+                                emos_pop -= damp_shift
+                        final_h_precip = max(0, min(100, int(round(emos_pop))))
+                    else:
+                        final_h_precip = int(round(base_pop))
                     final_h_wind = round(blended_wind / wind_w_total, 1) if wind_w_total > 0 else 0.0
                     final_h_gust = round(blended_gust / wind_w_total, 1) if wind_w_total > 0 else 0.0
                     final_h_dew = round(blended_dew / total_w, 1)
@@ -2493,93 +3027,6 @@ class WeatherProviderService:
                 final_h_vis = round(blended_vis / vis_w_total, 2) if vis_w_total > 0 else 16.0
 
                 raw_idx = start_idx + h_offset
-                if wdir_w_total > 0:
-                    h_wdir = int(round(math.degrees(math.atan2(blended_wdir_sin, blended_wdir_cos)))) % 360
-                else:
-                    h_wdir = (
-                        int(wdir_hourly_arr[raw_idx])
-                        if (raw_idx < len(wdir_hourly_arr) and wdir_hourly_arr[raw_idx] is not None)
-                        else 180
-                    )
-
-                thermo_rh = calc_relative_humidity(final_h_temp, final_h_dew)
-                if rh_w_total > 0:
-                    model_rh = blended_rh / rh_w_total
-                    h_rh = int(round(0.65 * thermo_rh + 0.35 * model_rh))
-                else:
-                    h_rh = thermo_rh
-                if settings.zus_accuracy_v2:
-                    final_h_feels = calc_apparent_temp_c(final_h_temp, float(h_rh), final_h_wind)
-
-                if cape_w_total > 0:
-                    h_cape = round(blended_cape / cape_w_total, 1)
-                else:
-                    h_cape = (
-                        round(float(cape_hourly_arr[raw_idx]), 1)
-                        if (raw_idx < len(cape_hourly_arr) and cape_hourly_arr[raw_idx] is not None)
-                        else 0.0
-                    )
-
-                if top_wet_code >= 51 and (
-                    (wet_w >= 0.32 and (final_h_precip >= 20 or final_h_pr_mm >= 0.08))
-                    or final_h_precip >= 40
-                    or final_h_pr_mm >= 0.12
-                ):
-                    top_code = top_wet_code
-                elif top_code < 45:
-                    # Reconcile sky condition code with RLS-blended cloud cover
-                    if final_h_cloud >= 80:
-                        top_code = 3
-                    elif final_h_cloud >= 26:
-                        top_code = 2
-                    else:
-                        top_code = 0
-
-                # Assimilate live ground-truth METAR / 1km Doppler radar into hour 0
-                live_wet_override = False
-                if h_offset == 0:
-                    min_doppler_dbz = 24.0 if (st_checked_now and not st_wet_now) else 18.0
-                    if station_composite and station_composite.get("wx_wmo"):
-                        top_code = int(station_composite["wx_wmo"])
-                        final_h_precip = max(final_h_precip, 85)
-                        final_h_pr_mm = max(final_h_pr_mm, float(station_composite.get("precip_mmhr") or 0.5))
-                        live_wet_override = top_code >= 51
-                    elif (
-                        doppler_telemetry
-                        and doppler_telemetry.currentDbz >= min_doppler_dbz
-                        and doppler_telemetry.precipRateMmHr >= 0.15
-                    ):
-                        top_code = 65 if doppler_telemetry.currentDbz >= 35.0 else (61 if doppler_telemetry.currentDbz >= 20.0 else 51)
-                        if final_h_temp <= 0.5:
-                            top_code = 71
-                        final_h_precip = max(final_h_precip, 75)
-                        final_h_pr_mm = max(final_h_pr_mm, doppler_telemetry.precipRateMmHr)
-                        live_wet_override = True
-
-                if len(hour_temps) >= 2:
-                    hourly_spreads.append(statistics.pstdev(hour_temps))
-
-                h_wb = calc_wet_bulb_c(final_h_temp, h_rh)
-                h_pt, h_snow_cm = blend_hourly_precip_and_snow(
-                    model_entries=hour_model_entries,
-                    total_w=total_w,
-                    blended_temp_c=final_h_temp,
-                    blended_rh=float(h_rh),
-                    blended_pop=final_h_precip,
-                    top_code=top_code,
-                    lead_hours=float(h_offset),
-                )
-                if h_offset == 0 and live_wet_override:
-                    live_pt = classify_precip_type(
-                        temp_c=final_h_temp, rh_pct=float(h_rh), wet_bulb_c=h_wb, wmo_code=top_code
-                    )
-                    if live_pt in ("snow", "sleet"):
-                        h_pt = live_pt
-                        h_snow_cm = max(
-                            h_snow_cm,
-                            round((final_h_pr_mm / 10.0) * calc_snow_liquid_ratio(final_h_temp, live_pt), 2),
-                        )
-
                 h_sw = (
                     round(float(sw_hourly_arr[raw_idx]), 1)
                     if (raw_idx < len(sw_hourly_arr) and sw_hourly_arr[raw_idx] is not None)
@@ -2615,6 +3062,132 @@ class WeatherProviderService:
                     if (raw_idx < len(cchigh_hourly_arr) and cchigh_hourly_arr[raw_idx] is not None)
                     else None
                 )
+
+                if wdir_w_total > 0:
+                    h_wdir = int(round(math.degrees(math.atan2(blended_wdir_sin, blended_wdir_cos)))) % 360
+                else:
+                    h_wdir = (
+                        int(wdir_hourly_arr[raw_idx])
+                        if (raw_idx < len(wdir_hourly_arr) and wdir_hourly_arr[raw_idx] is not None)
+                        else 180
+                    )
+
+                thermo_rh = calc_relative_humidity(final_h_temp, final_h_dew)
+                if rh_w_total > 0:
+                    model_rh = blended_rh / rh_w_total
+                    h_rh = int(round(0.65 * thermo_rh + 0.35 * model_rh))
+                else:
+                    h_rh = thermo_rh
+                if settings.zus_accuracy_v2:
+                    final_h_feels = calc_apparent_temp_c(
+                        final_h_temp,
+                        float(h_rh),
+                        final_h_wind,
+                        shortwave_rad_wm2=h_sw,
+                        is_day=h_isday,
+                    )
+
+                if cape_w_total > 0:
+                    h_cape = round(blended_cape / cape_w_total, 1)
+                else:
+                    h_cape = (
+                        round(float(cape_hourly_arr[raw_idx]), 1)
+                        if (raw_idx < len(cape_hourly_arr) and cape_hourly_arr[raw_idx] is not None)
+                        else 0.0
+                    )
+
+                if top_wet_code >= 51 and (
+                    (wet_w >= 0.32 and (final_h_precip >= 20 or final_h_pr_mm >= 0.08))
+                    or final_h_precip >= 40
+                    or final_h_pr_mm >= 0.12
+                ):
+                    top_code = top_wet_code
+                elif top_code < 45:
+                    # Reconcile sky condition code with RLS-blended cloud cover
+                    if final_h_cloud >= 80:
+                        top_code = 3
+                    elif final_h_cloud >= 26:
+                        top_code = 2
+                    else:
+                        top_code = 0
+
+                if (
+                    settings.zus_accuracy_v3
+                    and h_offset == 0
+                    and doppler_telemetry
+                    and doppler_telemetry.inConusGrid
+                    and doppler_telemetry.minuteProbabilities60m
+                ):
+                    cone_probs = [float(p) for p in doppler_telemetry.minuteProbabilities60m[:61]]
+                    radar_hr_pop = max(
+                        0.0,
+                        min(
+                            100.0,
+                            (0.70 * max(cone_probs) + 0.30 * (sum(cone_probs) / len(cone_probs))) * 100.0,
+                        ),
+                    )
+                    final_h_precip = max(0, min(100, int(round(0.55 * final_h_precip + 0.45 * radar_hr_pop))))
+
+                # Assimilate live ground-truth METAR / 1km Doppler radar into hour 0
+                live_wet_override = False
+                if h_offset == 0:
+                    min_doppler_dbz = 24.0 if (st_checked_now and not st_wet_now) else 18.0
+                    if station_composite and station_composite.get("wx_wmo"):
+                        top_code = int(station_composite["wx_wmo"])
+                        final_h_precip = max(final_h_precip, 85)
+                        final_h_pr_mm = max(final_h_pr_mm, float(station_composite.get("precip_mmhr") or 0.5))
+                        live_wet_override = top_code >= 51
+                    elif (
+                        doppler_telemetry
+                        and doppler_telemetry.currentDbz >= min_doppler_dbz
+                        and doppler_telemetry.precipRateMmHr >= 0.15
+                    ):
+                        top_code = 65 if doppler_telemetry.currentDbz >= 35.0 else (61 if doppler_telemetry.currentDbz >= 20.0 else 51)
+                        if final_h_temp <= 0.5:
+                            top_code = 71
+                        final_h_precip = max(final_h_precip, 75)
+                        final_h_pr_mm = max(final_h_pr_mm, doppler_telemetry.precipRateMmHr)
+                        live_wet_override = True
+
+                if len(hour_temps) >= 2:
+                    hourly_spreads.append(statistics.pstdev(hour_temps))
+
+                h_wb = calc_wet_bulb_c(final_h_temp, h_rh)
+                h_pt, h_snow_cm = blend_hourly_precip_and_snow(
+                    model_entries=hour_model_entries,
+                    total_w=total_w,
+                    blended_temp_c=final_h_temp,
+                    blended_rh=float(h_rh),
+                    blended_pop=final_h_precip,
+                    top_code=top_code,
+                    lead_hours=float(h_offset),
+                    freezing_level_m=h_flh,
+                    elevation_m=target_elevation,
+                )
+                if h_offset == 0 and live_wet_override:
+                    live_pt = classify_precip_type(
+                        temp_c=final_h_temp,
+                        rh_pct=float(h_rh),
+                        wet_bulb_c=h_wb,
+                        wmo_code=top_code,
+                        freezing_level_m=h_flh,
+                        elevation_m=target_elevation,
+                    )
+                    if live_pt in ("snow", "sleet"):
+                        h_pt = live_pt
+                        h_snow_cm = max(
+                            h_snow_cm,
+                            round(
+                                (final_h_pr_mm / 10.0)
+                                * calc_snow_liquid_ratio(
+                                    final_h_temp,
+                                    live_pt,
+                                    freezing_level_m=h_flh,
+                                    elevation_m=target_elevation,
+                                ),
+                                2,
+                            ),
+                        )
 
                 hourly_models.append(
                     HourlyForecastModel(
@@ -2892,6 +3465,66 @@ class WeatherProviderService:
                 else 2.0
             )
 
+            curr_sw = (
+                hourly_models[0].shortwaveRadiation
+                if (hourly_models and hourly_models[0].shortwaveRadiation is not None)
+                else (
+                    round(float(current_raw["shortwave_radiation"]), 1)
+                    if current_raw.get("shortwave_radiation") is not None
+                    else None
+                )
+            )
+            curr_vpd = (
+                hourly_models[0].vpdKpa
+                if (hourly_models and hourly_models[0].vpdKpa is not None)
+                else (
+                    round(float(current_raw["vapour_pressure_deficit"]), 2)
+                    if current_raw.get("vapour_pressure_deficit") is not None
+                    else None
+                )
+            )
+            curr_flh = (
+                hourly_models[0].freezingLevelMeters
+                if (hourly_models and hourly_models[0].freezingLevelMeters is not None)
+                else est_flh_now
+            )
+            curr_isday = (
+                bool(int(current_raw["is_day"]))
+                if current_raw.get("is_day") is not None
+                else (
+                    hourly_models[0].isDay
+                    if (hourly_models and hourly_models[0].isDay is not None)
+                    else None
+                )
+            )
+            curr_cclow = (
+                hourly_models[0].cloudCoverLow
+                if (hourly_models and hourly_models[0].cloudCoverLow is not None)
+                else (
+                    int(round(float(current_raw["cloud_cover_low"])))
+                    if current_raw.get("cloud_cover_low") is not None
+                    else None
+                )
+            )
+            curr_ccmid = (
+                hourly_models[0].cloudCoverMid
+                if (hourly_models and hourly_models[0].cloudCoverMid is not None)
+                else (
+                    int(round(float(current_raw["cloud_cover_mid"])))
+                    if current_raw.get("cloud_cover_mid") is not None
+                    else None
+                )
+            )
+            curr_cchigh = (
+                hourly_models[0].cloudCoverHigh
+                if (hourly_models and hourly_models[0].cloudCoverHigh is not None)
+                else (
+                    int(round(float(current_raw["cloud_cover_high"])))
+                    if current_raw.get("cloud_cover_high") is not None
+                    else None
+                )
+            )
+
             thermo_rh_now = calc_relative_humidity(final_current_temp, dewpoint_c)
             if settings.zus_accuracy_v2:
                 if station_in_range and station_composite.get("humidity") is not None:
@@ -2910,7 +3543,11 @@ class WeatherProviderService:
                 else:
                     curr_hum = thermo_rh_now
                 final_current_feels = calc_apparent_temp_c(
-                    final_current_temp, float(curr_hum), wind_speed_kmh
+                    final_current_temp,
+                    float(curr_hum),
+                    wind_speed_kmh,
+                    shortwave_rad_wm2=curr_sw,
+                    is_day=curr_isday,
                 )
             else:
                 curr_hum = int(
@@ -2936,6 +3573,8 @@ class WeatherProviderService:
                 wet_bulb_c=curr_wb,
                 wmo_code=observed_wmo,
                 metar_wx=local_station_wx,
+                freezing_level_m=curr_flh,
+                elevation_m=target_elevation,
             )
 
             # Anchor hourly[0] ("NOW") to assimilated current state and smoothly decay station innovations into +1h..+3h
@@ -2976,12 +3615,18 @@ class WeatherProviderService:
                                 hk.dewPoint = round(min(hk.temperature, hk.dewPoint + dewp_delta_now * decay_factor), 1)
                             if abs(wind_delta_now) >= 0.3:
                                 hk.windSpeed = round(max(0.0, hk.windSpeed + wind_delta_now * decay_factor), 1)
+                                hk.windGusts = round(
+                                    max(hk.windSpeed, (hk.windGusts or hk.windSpeed) + wind_delta_now * decay_factor),
+                                    1,
+                                )
                             if hk.dewPoint is not None:
                                 hk.humidity = calc_relative_humidity(hk.temperature, hk.dewPoint)
                             hk.feelsLike = calc_apparent_temp_c(
                                 hk.temperature,
                                 float(hk.humidity if hk.humidity is not None else 55),
                                 hk.windSpeed,
+                                shortwave_rad_wm2=hk.shortwaveRadiation,
+                                is_day=hk.isDay,
                             )
                         elif abs(temp_delta_now) >= 0.1 and hk.feelsLike is not None:
                             hk.feelsLike = round(hk.feelsLike + round(temp_delta_now * decay_factor, 1), 1)
@@ -2994,6 +3639,9 @@ class WeatherProviderService:
                         "precip_prob": hm.precipitationChance,
                         "wind_kmh": hm.windSpeed,
                         "wmo_code": hm.wmoCode,
+                        "dew_c": hm.dewPoint,
+                        "precip_mm": hm.precipMm,
+                        "wind_dir": hm.windDirection,
                     }
                     for hm in hourly_models
                 ]
@@ -3044,7 +3692,7 @@ class WeatherProviderService:
                 h_loc_key = (h_m.time + tz_delta).strftime("%Y-%m-%d")
                 hourly_by_local_date.setdefault(h_loc_key, []).append(h_m)
 
-            raw_hours_by_local_date: Dict[str, List[tuple[int, int]]] = {}
+            raw_hours_by_local_date: Dict[str, List[Tuple[int, int]]] = {}
             for r_idx, t_str in enumerate(times_list):
                 try:
                     dt_u = datetime.strptime(str(t_str)[:16], "%Y-%m-%dT%H:%M")
@@ -3143,9 +3791,23 @@ class WeatherProviderService:
                             if ri < len(h_c_arr) and h_c_arr[ri] is not None
                         ]
                         m_psum = sum(pr_vals) if pr_vals else 0.0
+                        eff_pop_list = list(pop_vals)
                         if pop_vals:
                             precip_blend += max(pop_vals) * w_pop
                             d_pop_w_total += w_pop
+                        elif settings.zus_accuracy_v2 and settings.zus_accuracy_v3:
+                            eff_pop_list = [
+                                float(
+                                    estimate_model_pop_from_qpf(
+                                        float(h_pr_arr[ri]) if (ri < len(h_pr_arr) and h_pr_arr[ri] is not None) else 0.0,
+                                        int(h_c_arr[ri]) if (ri < len(h_c_arr) and h_c_arr[ri] is not None) else 0,
+                                    )
+                                )
+                                for ri, _ in loc_raw_hours
+                            ]
+                            if eff_pop_list:
+                                precip_blend += max(eff_pop_list) * (0.75 * w_pop)
+                                d_pop_w_total += 0.75 * w_pop
                         elif not settings.zus_accuracy_v2:
                             d_pop_w_total += w
                         psum_blend += m_psum * w_qpf
@@ -3160,7 +3822,7 @@ class WeatherProviderService:
                         if w > best_w and c_vals:
                             best_w = w
                             wet_c = [cv for cv in c_vals if cv >= 51]
-                            if wet_c and max(pop_vals or [0.0]) >= 30:
+                            if wet_c and max(eff_pop_list or [0.0]) >= 30:
                                 day_code = max(wet_c)
                             else:
                                 dry_c = [cv for cv in c_vals if cv < 51]
@@ -3186,6 +3848,11 @@ class WeatherProviderService:
                     ):
                         max_t_blend += (float(d_max_arr[raw_d_idx]) - bias_max) * w
                         min_t_blend += (float(d_min_arr[raw_d_idx]) - bias_min) * w
+                        raw_dc = (
+                            int(d_code_arr[raw_d_idx])
+                            if (raw_d_idx < len(d_code_arr) and d_code_arr[raw_d_idx] is not None)
+                            else 0
+                        )
                         has_d_pop = raw_d_idx < len(d_pop_arr) and d_pop_arr[raw_d_idx] is not None
                         pop_val = float(d_pop_arr[raw_d_idx]) if has_d_pop else 0.0
                         psum_val = float(d_psum_arr[raw_d_idx]) if raw_d_idx < len(d_psum_arr) and d_psum_arr[raw_d_idx] is not None else 0.0
@@ -3193,6 +3860,11 @@ class WeatherProviderService:
                         if has_d_pop:
                             precip_blend += pop_val * w_pop
                             d_pop_w_total += w_pop
+                        elif settings.zus_accuracy_v2 and settings.zus_accuracy_v3:
+                            est_d_pop = float(estimate_model_pop_from_qpf(psum_val / 4.0, raw_dc))
+                            precip_blend += est_d_pop * (0.75 * w_pop)
+                            d_pop_w_total += 0.75 * w_pop
+                            pop_val = est_d_pop
                         elif not settings.zus_accuracy_v2:
                             d_pop_w_total += w
                         psum_blend += psum_val * w_qpf
@@ -3206,7 +3878,6 @@ class WeatherProviderService:
                             mod_wet_w += w
                         if w > best_w and raw_d_idx < len(d_code_arr) and d_code_arr[raw_d_idx] is not None:
                             best_w = w
-                            raw_dc = int(d_code_arr[raw_d_idx])
                             day_code = 2 if (pop_val < 30 and raw_dc >= 51) else raw_dc
 
                 if w_total > 0:
@@ -3316,7 +3987,7 @@ class WeatherProviderService:
                         minTemperature=d_min,
                         maxTemperature=max(d_min, d_max),
                         precipitationChance=max(0, min(100, d_pop)),
-                        precipSumMm=d_psum,
+                        precipSumMm=eff_d_psum if day_slice else d_psum,
                         uvIndexMax=round(d_uv, 1),
                         windSpeedMax=d_wmax,
                         windDirectionDominant=d_wdir,
@@ -3331,71 +4002,13 @@ class WeatherProviderService:
             temp_max_today = daily_models[0].maxTemperature if daily_models else final_current_temp
             temp_min_today = daily_models[0].minTemperature if daily_models else final_current_temp
 
-            curr_sw = (
-                hourly_models[0].shortwaveRadiation
-                if (hourly_models and hourly_models[0].shortwaveRadiation is not None)
-                else (
-                    round(float(current_raw["shortwave_radiation"]), 1)
-                    if current_raw.get("shortwave_radiation") is not None
-                    else None
-                )
-            )
-            curr_vpd = (
-                hourly_models[0].vpdKpa
-                if (hourly_models and hourly_models[0].vpdKpa is not None)
-                else (
-                    round(float(current_raw["vapour_pressure_deficit"]), 2)
-                    if current_raw.get("vapour_pressure_deficit") is not None
-                    else None
-                )
-            )
-            curr_flh = (
-                hourly_models[0].freezingLevelMeters
-                if (hourly_models and hourly_models[0].freezingLevelMeters is not None)
-                else None
-            )
-            curr_isday = (
-                bool(int(current_raw["is_day"]))
-                if current_raw.get("is_day") is not None
-                else (
-                    hourly_models[0].isDay
-                    if (hourly_models and hourly_models[0].isDay is not None)
-                    else None
-                )
-            )
-            curr_cclow = (
-                hourly_models[0].cloudCoverLow
-                if (hourly_models and hourly_models[0].cloudCoverLow is not None)
-                else (
-                    int(round(float(current_raw["cloud_cover_low"])))
-                    if current_raw.get("cloud_cover_low") is not None
-                    else None
-                )
-            )
-            curr_ccmid = (
-                hourly_models[0].cloudCoverMid
-                if (hourly_models and hourly_models[0].cloudCoverMid is not None)
-                else (
-                    int(round(float(current_raw["cloud_cover_mid"])))
-                    if current_raw.get("cloud_cover_mid") is not None
-                    else None
-                )
-            )
-            curr_cchigh = (
-                hourly_models[0].cloudCoverHigh
-                if (hourly_models and hourly_models[0].cloudCoverHigh is not None)
-                else (
-                    int(round(float(current_raw["cloud_cover_high"])))
-                    if current_raw.get("cloud_cover_high") is not None
-                    else None
-                )
-            )
-
             effective_city_name = city_name
             if self._is_generic_city_name(city_name):
                 prev_entry = self._cache.get(key)
                 if prev_entry and not self._is_generic_city_name(prev_entry["data"].current.cityName):
                     effective_city_name = prev_entry["data"].current.cityName
+
+            nearest_lgt_km, lgt_1h = self._query_lightning_proximity(latitude, longitude)
 
             current_model = WeatherDataModel(
                 cityName=effective_city_name,
@@ -3442,6 +4055,8 @@ class WeatherProviderService:
                 treePollen=tree_pollen_val,
                 grassPollen=grass_pollen_val,
                 weedPollen=weed_pollen_val,
+                nearestLightningKm=nearest_lgt_km,
+                lightningStrikes1h=lgt_1h,
             )
 
             result = WeatherResponse(

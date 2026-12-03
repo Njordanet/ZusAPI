@@ -44,9 +44,26 @@ def _wmo_to_base_symbol(code: int, is_day: bool) -> str:
     return "cloud.sun" if is_day else "cloud.moon"
 
 
-def _compute_rain_strings(rates: List[float]) -> tuple[str, str, str]:
+def _compute_rain_strings(rates: List[float], precip_type: Optional[str] = None) -> tuple[str, str, str]:
     threshold = 0.12
     first_idx = next((i for i, r in enumerate(rates) if r >= threshold), -1)
+    pt = (precip_type or "").lower().strip()
+    peak = max((r for r in rates if r >= threshold), default=0.0)
+    if pt == "snow":
+        noun = "Snow"
+        short_noun = "Snow"
+    elif pt == "sleet":
+        noun = "Wintry mix"
+        short_noun = "Wintry mix"
+    else:
+        short_noun = "Rain"
+        if peak >= 6.0:
+            noun = "Heavy rain"
+        elif peak >= 1.5:
+            noun = "Moderate rain"
+        else:
+            noun = "Light rain"
+
     if first_idx > 0:
         last_idx = first_idx
         for i in range(first_idx, len(rates)):
@@ -56,18 +73,24 @@ def _compute_rain_strings(rates: List[float]) -> tuple[str, str, str]:
                 break
         dur = max(5, last_idx - first_idx)
         return (
-            f"Rain in {first_idx} min",
-            f"Rain starting in {first_idx} min",
-            f"Light rain stopping {dur} min later",
+            f"{short_noun} in {first_idx} min",
+            f"{short_noun} starting in {first_idx} min",
+            f"{noun} stopping {dur} min later",
         )
     if first_idx == 0:
         stop_idx = next(
             (i for i in range(3, len(rates)) if rates[i] < threshold),
-            28,
+            None,
         )
+        if stop_idx is None:
+            return (
+                f"{noun} (1h+)",
+                f"{noun} currently falling",
+                "Continuing past 60 min",
+            )
         return (
-            f"Rain for {stop_idx} min",
-            "Light rain currently falling",
+            f"{noun} for {stop_idx} min",
+            f"{noun} currently falling",
             f"Stopping in {stop_idx} min",
         )
     return (
@@ -367,7 +390,7 @@ async def _refresh_stale_widget_entry(entry: Dict[str, Any]) -> Dict[str, Any]:
     # Only activate the 60-minute precipitation curve UI when meaningful rates exist on the curve
     wet_minutes = sum(1 for r in minute_rates if r >= 0.12)
     is_precip_soon = wet_minutes >= 2
-    short_rain, start_line, stop_line = _compute_rain_strings(minute_rates)
+    short_rain, start_line, stop_line = _compute_rain_strings(minute_rates, cur.precipType)
 
     now_utc_hour = datetime.now(timezone.utc).replace(minute=0, second=0, microsecond=0)
     future_hourly = [
@@ -438,8 +461,12 @@ async def _refresh_stale_widget_entry(entry: Dict[str, Any]) -> Dict[str, Any]:
 
     daily_items: List[Dict[str, Any]] = []
     for idx, day in enumerate(wx.daily[:7]):
-        day_dt = day.date.astimezone(tz) if day.date.tzinfo else day.date
-        d_label = "TODAY" if idx == 0 else day_dt.strftime("%a").upper()
+        local_date = (
+            day.date.date()
+            if (day.date.hour == 12 and day.date.minute == 0 and day.date.second == 0)
+            else (day.date.astimezone(tz).date() if day.date.tzinfo else day.date.date())
+        )
+        d_label = "TODAY" if idx == 0 else local_date.strftime("%a").upper()
         daily_items.append(
             {
                 "dayLabel": d_label,

@@ -27,14 +27,14 @@ def _calc_moon_phase(dt: datetime) -> float:
     return round(phase, 2)
 
 
-def _parse_iso_to_ts(iso_str: Optional[str], default_ts: int) -> int:
+def _parse_iso_to_ts(iso_str: Optional[str], default_ts: int, utc_offset_seconds: int = 0) -> int:
     if not iso_str:
         return default_ts
     try:
         s = iso_str.strip().replace("Z", "+00:00")
         dt = datetime.fromisoformat(s)
         if dt.tzinfo is None:
-            dt = dt.replace(tzinfo=timezone.utc)
+            dt = dt.replace(tzinfo=timezone(timedelta(seconds=utc_offset_seconds)))
         return int(dt.timestamp())
     except Exception:
         return default_ts
@@ -218,12 +218,12 @@ async def _build_darksky_payload(
 
     # Today's sunrise/sunset timestamps for accurate day/night icon selection
     sr_today_ts = (
-        _parse_iso_to_ts(w_resp.daily[0].sunrise, now_ts - 6 * 3600)
+        _parse_iso_to_ts(w_resp.daily[0].sunrise, now_ts - 6 * 3600, w_resp.utcOffsetSeconds)
         if w_resp.daily
         else now_ts - 6 * 3600
     )
     ss_today_ts = (
-        _parse_iso_to_ts(w_resp.daily[0].sunset, now_ts + 6 * 3600)
+        _parse_iso_to_ts(w_resp.daily[0].sunset, now_ts + 6 * 3600, w_resp.utcOffsetSeconds)
         if w_resp.daily
         else now_ts + 6 * 3600
     )
@@ -393,7 +393,12 @@ async def _build_darksky_payload(
             hourly_by_local_date.setdefault((h.time + tz_delta).date(), []).append(h)
 
         for d_idx, d in enumerate(w_resp.daily):
-            d_ts = int(d.date.replace(hour=0, minute=0, second=0, microsecond=0).timestamp())
+            d_local_date = _daily_local_date(d.date, tz_delta)
+            d_ts = int(
+                (datetime(d_local_date.year, d_local_date.month, d_local_date.day) - timedelta(seconds=w_resp.utcOffsetSeconds))
+                .replace(tzinfo=timezone.utc)
+                .timestamp()
+            )
             d_prob = round(d.precipitationChance / 100.0, 2)
             d_mmhr = (
                 (round(d.precipSumMm / 8.0, 2) if d.precipSumMm > 0 else 0.0)
@@ -402,11 +407,11 @@ async def _build_darksky_payload(
             )
             t_min = _convert_temp(d.minTemperature, units_norm)
             t_max = _convert_temp(d.maxTemperature, units_norm)
-            sr_ts = _parse_iso_to_ts(d.sunrise, d_ts + 6 * 3600)
-            ss_ts = _parse_iso_to_ts(d.sunset, d_ts + 18 * 3600)
+            sr_ts = _parse_iso_to_ts(d.sunrise, d_ts + 6 * 3600, w_resp.utcOffsetSeconds)
+            ss_ts = _parse_iso_to_ts(d.sunset, d_ts + 18 * 3600, w_resp.utcOffsetSeconds)
 
             day_hours = (
-                hourly_by_local_date.get(_daily_local_date(d.date, tz_delta))
+                hourly_by_local_date.get(d_local_date)
                 if settings.zus_accuracy_v2
                 else None
             ) or w_resp.hourly[d_idx * 24 : (d_idx + 1) * 24]
@@ -419,10 +424,18 @@ async def _build_darksky_payload(
 
                 h_t_max = max(day_hours, key=lambda h: h.temperature)
                 h_t_min = min(day_hours, key=lambda h: h.temperature)
-                t_high_val = _convert_temp(h_t_max.temperature, units_norm)
-                t_high_time = int(h_t_max.time.timestamp())
-                t_low_val = _convert_temp(h_t_min.temperature, units_norm)
-                t_low_time = int(h_t_min.time.timestamp())
+                if d.maxTemperature > h_t_max.temperature + 0.5:
+                    t_high_val = t_max
+                    t_high_time = sr_ts + int((ss_ts - sr_ts) * 0.72)
+                else:
+                    t_high_val = _convert_temp(h_t_max.temperature, units_norm)
+                    t_high_time = int(h_t_max.time.timestamp())
+                if d.minTemperature < h_t_min.temperature - 0.5:
+                    t_low_val = t_min
+                    t_low_time = sr_ts - 1800
+                else:
+                    t_low_val = _convert_temp(h_t_min.temperature, units_norm)
+                    t_low_time = int(h_t_min.time.timestamp())
 
                 h_fl_max = max(day_hours, key=lambda h: (h.feelsLike if h.feelsLike is not None else h.temperature))
                 h_fl_min = min(day_hours, key=lambda h: (h.feelsLike if h.feelsLike is not None else h.temperature))
@@ -823,8 +836,8 @@ async def get_owm_onecall_standard(
         if settings.zus_accuracy_v2
         else now_ts
     )
-    sr_today = _parse_iso_to_ts(w_resp.daily[0].sunrise, now_ts - 6 * 3600) if w_resp.daily else now_ts - 6 * 3600
-    ss_today = _parse_iso_to_ts(w_resp.daily[0].sunset, now_ts + 6 * 3600) if w_resp.daily else now_ts + 6 * 3600
+    sr_today = _parse_iso_to_ts(w_resp.daily[0].sunrise, now_ts - 6 * 3600, w_resp.utcOffsetSeconds) if w_resp.daily else now_ts - 6 * 3600
+    ss_today = _parse_iso_to_ts(w_resp.daily[0].sunset, now_ts + 6 * 3600, w_resp.utcOffsetSeconds) if w_resp.daily else now_ts + 6 * 3600
     is_day_now = _is_daytime_ts(now_ts, sr_today, ss_today, w_resp.utcOffsetSeconds)
 
     payload: Dict[str, Any] = {
@@ -916,8 +929,8 @@ async def get_owm_onecall_standard(
             owm_daily.append(
                 {
                     "dt": int(d.date.timestamp()),
-                    "sunrise": _parse_iso_to_ts(d.sunrise, int(d.date.timestamp()) + 6 * 3600),
-                    "sunset": _parse_iso_to_ts(d.sunset, int(d.date.timestamp()) + 18 * 3600),
+                    "sunrise": _parse_iso_to_ts(d.sunrise, int(d.date.timestamp()) + 6 * 3600, w_resp.utcOffsetSeconds),
+                    "sunset": _parse_iso_to_ts(d.sunset, int(d.date.timestamp()) + 18 * 3600, w_resp.utcOffsetSeconds),
                     "moon_phase": _calc_moon_phase(d.date),
                     "summary": d.condition.value,
                     "temp": {
@@ -989,8 +1002,8 @@ async def get_owm_v25_current_weather(
     )
     cur = w_resp.current
     now_ts = int(cur.timestamp.timestamp())
-    sr_today = _parse_iso_to_ts(w_resp.daily[0].sunrise, now_ts - 6 * 3600) if w_resp.daily else now_ts - 6 * 3600
-    ss_today = _parse_iso_to_ts(w_resp.daily[0].sunset, now_ts + 6 * 3600) if w_resp.daily else now_ts + 6 * 3600
+    sr_today = _parse_iso_to_ts(w_resp.daily[0].sunrise, now_ts - 6 * 3600, w_resp.utcOffsetSeconds) if w_resp.daily else now_ts - 6 * 3600
+    ss_today = _parse_iso_to_ts(w_resp.daily[0].sunset, now_ts + 6 * 3600, w_resp.utcOffsetSeconds) if w_resp.daily else now_ts + 6 * 3600
     is_day_now = _is_daytime_ts(now_ts, sr_today, ss_today, w_resp.utcOffsetSeconds)
 
     return {

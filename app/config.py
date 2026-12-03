@@ -60,6 +60,11 @@ class Settings(BaseSettings):
     verification_interval_seconds: int = 7200  # 2 hours background verification pass
     standard_lapse_rate_c_per_km: float = 6.5  # Standard adiabatic lapse rate (-6.5°C / 1000m)
     zus_accuracy_v2: bool = True  # Runtime kill-switch for accuracy v2 algorithms
+    zus_accuracy_v3: bool = True
+    glm_enabled: bool = True
+    mrms_dualpol_enabled: bool = True
+    benchmark_panel_enabled: bool = True
+    nwp_cache_grid_deg: float = 0.04
     station_max_age_minutes: int = 65  # Reject stale surface station observations older than 65m
     
     class Config:

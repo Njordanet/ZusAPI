@@ -2,9 +2,13 @@ FROM python:3.12-slim
 
 WORKDIR /app
 
-# Install system dependencies (curl for healthcheck)
+# Install system dependencies (curl for healthcheck, ecCodes/HDF5/GLib for GRIB2/HDF5/OpenCV)
 RUN apt-get update && apt-get install -y --no-install-recommends \
     curl \
+    libeccodes0 \
+    libhdf5-310 \
+    libhdf5-hl-310 \
+    libglib2.0-0t64 \
     && rm -rf /var/lib/apt/lists/*
 
 # Install python dependencies

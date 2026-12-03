@@ -2,6 +2,20 @@
 
 All notable changes to this service will be documented in this file.
 
+## [v1.12.0] - 2026-12-02
+
+### Dual-Pol Precipitation Phase, Satellite Lightning & Physics-Calibrated Forecasting
+- **Dual-Polarization Radar & Spectral Nowcasting**:
+  - Added dual-polarization radar precipitation phase classification to distinguish snow, freezing rain, sleet, hail, convective rain, and stratiform rain across minute-by-minute nowcasts.
+  - Upgraded radar advection with dense optical-flow motion tracking, semi-Lagrangian trajectory extrapolation, and scale-dependent spectral decay with calibrated uncertainty bounds.
+- **High-Frequency Satellite Lightning Telemetry**:
+  - Integrated real-time geostationary satellite lightning detection into weather and lightning endpoints, reporting nearest flash distance, hourly strike counts, and flash rate density.
+- **Physics-Calibrated Surface & Snowfall Modeling**:
+  - Added smooth outdoor apparent-temperature and variable snow-to-liquid ratio physics, multi-model probability calibration, and spatial weather-station elevation adjustments.
+- **Batch City Cards, Verification & Compute Efficiency**:
+  - Added a batch city card weather endpoint for multi-location summaries and automated forecast verification and accuracy reporting.
+  - Applied container and spatial-processing compute optimizations to keep memory usage bounded and response latencies low.
+
 ## [v1.11.0] - 2026-11-29
 
 ### Proactive Widget Cache Warming, Single-Flight SWR & Full Telemetry Refresh

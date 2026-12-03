@@ -24,6 +24,7 @@ services:
       dockerfile: Dockerfile
     container_name: zus-api
     restart: always
+    mem_limit: 1200m
     depends_on:
       zus-db:
         condition: service_healthy
@@ -36,6 +37,7 @@ services:
       - PORT=8000
       - LOG_LEVEL=${LOG_LEVEL:-info}
       - DATA_DIR=/app/data
+      - MALLOC_ARENA_MAX=2
       - DATABASE_URL=postgresql://${POSTGRES_USER:-zus}:${POSTGRES_PASSWORD:-zus_olympus_pass}@zus-db:5432/${POSTGRES_DB:-zus_telemetry}
       - PIRATE_WEATHER_API_KEY=${PIRATE_WEATHER_API_KEY:-}
       - TOMORROW_IO_API_KEY=${TOMORROW_IO_API_KEY:-}
@@ -45,6 +47,7 @@ services:
       - SUPABASE_JWT_SECRET=${SUPABASE_JWT_SECRET:-}
       - ZUS_ADMIN_API_KEY=${ZUS_ADMIN_API_KEY:-}
       - ZUS_ACCURACY_V2=${ZUS_ACCURACY_V2:-true}
+      - ZUS_ACCURACY_V3=${ZUS_ACCURACY_V3:-true}
       - STATION_MAX_AGE_MINUTES=${STATION_MAX_AGE_MINUTES:-65}
       - FOUNDER_AUTO_CUTOFF_ISO=${FOUNDER_AUTO_CUTOFF_ISO:-}
       - APPLE_BUNDLE_ID=${APPLE_BUNDLE_ID:-com.zuscast.mobile}
@@ -70,7 +73,7 @@ services:
     depends_on:
       zus-api:
         condition: service_healthy
-    command: tunnel --no-autoupdate run --token ${CLOUDFLARE_TUNNEL_TOKEN:-eyJhIjoiZWE4MTVjN2FlOWZlNjFmYzc4NDE0YzRkYTk2YWYwNjYiLCJ0IjoiZDNjMTQ3MTktMzUyMi00MTk2LTkxYWQtNTZhMWYxNjk1MDI3IiwicyI6Ik5HTTBPRFE1TjJJdE5UazNNeTAwWTJSaExUZ3dZekl0WTJRNFlUUmtNbUprWmpZeiJ9}
+    command: tunnel --no-autoupdate --protocol http2 run --token ${CLOUDFLARE_TUNNEL_TOKEN:?CLOUDFLARE_TUNNEL_TOKEN must be set}
 
 volumes:
   zus-postgres-data:

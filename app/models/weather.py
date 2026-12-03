@@ -148,6 +148,8 @@ class RadarLocalTelemetry(BaseModel):
     minuteByMinuteRates: List[float] = []
     minuteProbabilities60m: List[float] = Field(default_factory=list)
     minuteIntensityErrors60m: List[float] = Field(default_factory=list)
+    radarPrecipPhase: Optional[str] = None
+    minutePrecipTypes60m: List[str] = Field(default_factory=list)
 
 
 class RadarManifestResponse(BaseModel):
@@ -208,6 +210,8 @@ class WeatherDataModel(BaseModel):
     treePollen: Optional[float] = None
     grassPollen: Optional[float] = None
     weedPollen: Optional[float] = None
+    nearestLightningKm: Optional[float] = None
+    lightningStrikes1h: Optional[int] = None
 
 
 class HourlyForecastModel(BaseModel):
@@ -322,3 +326,43 @@ class LightningTelemetryResponse(BaseModel):
 WeatherData = WeatherDataModel
 HourlyForecast = HourlyForecastModel
 DailyForecast = DailyForecastModel
+
+
+class BatchLocationItem(BaseModel):
+    id: Optional[str] = None
+    lat: float = Field(..., ge=-90.0, le=90.0)
+    lon: float = Field(..., ge=-180.0, le=180.0)
+    city: str = "Unknown Location"
+
+
+class BatchWeatherRequest(BaseModel):
+    locations: List[BatchLocationItem] = Field(..., max_length=15)
+    units: str = "metric"
+
+
+class BatchWeatherCard(BaseModel):
+    id: Optional[str] = None
+    lat: float
+    lon: float
+    cityName: str
+    temperature: float
+    feelsLike: float
+    tempMin: float
+    tempMax: float
+    condition: WeatherCondition
+    wmoCode: int = 0
+    isDay: Optional[bool] = None
+    timezone: str = "UTC"
+    utcOffsetSeconds: int = 0
+    precipIntensityMmHr: float = 0.0
+    precipType: Optional[str] = None
+    nowcastSummary: Optional[str] = None
+    alertsCount: int = 0
+    localStationName: Optional[str] = None
+    nearestLightningKm: Optional[float] = None
+    cached: bool = False
+
+
+class BatchWeatherResponse(BaseModel):
+    items: List[BatchWeatherCard]
+    generatedAt: datetime = Field(default_factory=lambda: datetime.now(timezone.utc))

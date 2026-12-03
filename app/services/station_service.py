@@ -1,9 +1,10 @@
 import asyncio
 import math
 import statistics
+import weakref
 from collections import OrderedDict
 from datetime import datetime, timezone
-from typing import List, Tuple, Optional, Dict, Any
+from typing import List, Tuple, Optional, Dict, Any, Set
 from app.config import settings
 from app.models.weather import HyperlocalStationReading, WeatherCondition
 from app.services.db import db_manager
@@ -135,16 +136,77 @@ def haversine_km(lat1: float, lon1: float, lat2: float, lon2: float) -> float:
     return 2.0 * r * math.atan2(math.sqrt(a), math.sqrt(1.0 - a))
 
 
-def elevation_adjust_temp(raw_temp_c: float, station_elev_m: float, target_elev_m: float) -> float:
+def elevation_adjust_temp(
+    raw_temp_c: float,
+    station_elev_m: float,
+    target_elev_m: float,
+    lapse_rate_c_per_km: Optional[float] = None,
+) -> float:
     """
     Adjusts a station's temperature to the user's target elevation using the
-    standard environmental lapse rate (6.5°C per 1000m).
-    If a station is higher than the target, its air is cooler, so we add +6.5°C/km.
+    provided or standard environmental lapse rate (default 6.5°C per 1000m).
+    If a station is higher than the target, its air is cooler, so we add +lapse_rate°C/km.
     """
+    rate = (
+        settings.standard_lapse_rate_c_per_km
+        if lapse_rate_c_per_km is None
+        else float(lapse_rate_c_per_km)
+    )
     delta_km = (station_elev_m - target_elev_m) / 1000.0
     # Cap correction at +/- 6°C to avoid extreme distortion in inversions
-    correction = max(-6.0, min(6.0, delta_km * settings.standard_lapse_rate_c_per_km))
+    correction = max(-6.0, min(6.0, delta_km * rate))
     return round(raw_temp_c + correction, 2)
+
+
+def estimate_stability_lapse_rate(
+    candidates: List[Dict[str, Any]],
+    is_day: Optional[bool] = None,
+    cloud_cover: Optional[float] = None,
+    wind_kmh: Optional[float] = None,
+) -> float:
+    """
+    Estimates a stability-aware local environmental lapse rate (°C/km) by blending
+    a boundary-layer physical prior with an empirical OLS fit across local stations
+    when sufficient elevation span (>=150m) exists.
+    """
+    if not settings.zus_accuracy_v3:
+        return settings.standard_lapse_rate_c_per_km
+
+    if (
+        is_day is False
+        and (cloud_cover is not None and cloud_cover < 35.0)
+        and (wind_kmh is not None and wind_kmh < 10.0)
+    ):
+        prior = 1.0
+    elif is_day is True and (cloud_cover is None or cloud_cover < 50.0):
+        prior = 7.2
+    else:
+        prior = settings.standard_lapse_rate_c_per_km
+
+    lapse = prior
+    if len(candidates) >= 3:
+        qc_cands = [
+            c
+            for c in candidates
+            if c.get("qc_passed", True)
+            and c.get("elev_m") is not None
+            and c.get("raw_temp_c") is not None
+        ]
+        if len(qc_cands) >= 3:
+            elevs = [float(c["elev_m"]) for c in qc_cands]
+            if (max(elevs) - min(elevs)) >= 150.0:
+                xs = [e / 1000.0 for e in elevs]
+                ys = [float(c["raw_temp_c"]) for c in qc_cands]
+                mx = sum(xs) / len(xs)
+                my = sum(ys) / len(ys)
+                sxx = sum((x - mx) ** 2 for x in xs)
+                if sxx > 1e-6:
+                    sxy = sum((x - mx) * (y - my) for x, y in zip(xs, ys))
+                    slope = sxy / sxx
+                    empirical_lapse = max(-6.0, min(9.8, -slope))
+                    lapse = 0.5 * empirical_lapse + 0.5 * prior
+
+    return round(lapse, 2)
 
 
 def elevation_adjust_dewpoint(
@@ -233,7 +295,8 @@ class HyperlocalStationService:
         self._max_cache_entries = 256
         self._station_cache_ttl = 300.0  # 5 minutes
         self._nws_points_cache: OrderedDict[str, str] = OrderedDict()
-        self._inflight_locks: Dict[str, asyncio.Lock] = {}
+        self._inflight_locks: weakref.WeakValueDictionary = weakref.WeakValueDictionary()
+        self._bg_tasks: Set[asyncio.Task] = set()
 
     @staticmethod
     def _sector_key(lat: float, lon: float) -> str:
@@ -248,16 +311,31 @@ class HyperlocalStationService:
         lat: float,
         lon: float,
         target_elev_m: float,
+        is_day: Optional[bool] = None,
+        cloud_cover: Optional[float] = None,
+        wind_kmh: Optional[float] = None,
     ) -> Tuple[List[HyperlocalStationReading], Optional[Dict[str, Any]]]:
         if not candidates:
             return [], None
+
+        eff_lapse = estimate_stability_lapse_rate(
+            candidates,
+            is_day=is_day,
+            cloud_cover=cloud_cover,
+            wind_kmh=wind_kmh,
+        )
 
         # Recompute exact distance & target elevation adjustment for the caller's coordinates
         recomputed: List[Dict[str, Any]] = []
         for orig in candidates:
             c = dict(orig)
             c["dist_km"] = round(haversine_km(lat, lon, c["lat"], c["lon"]), 2)
-            c["adj_temp_c"] = elevation_adjust_temp(c["raw_temp_c"], c["elev_m"], target_elev_m)
+            c["adj_temp_c"] = elevation_adjust_temp(
+                c["raw_temp_c"],
+                c["elev_m"],
+                target_elev_m,
+                lapse_rate_c_per_km=eff_lapse,
+            )
             recomputed.append(c)
 
         recomputed.sort(key=lambda x: x["dist_km"])
@@ -412,6 +490,11 @@ class HyperlocalStationService:
             "wx_wmo": active_wx_station["wx_wmo"] if active_wx_station else None,
             "precip_mmhr": active_wx_station["precip_mmhr"] if active_wx_station else 0.0,
             "wx_station_dist_km": active_wx_station["dist_km"] if active_wx_station else None,
+            "has_precip_gauge": any(
+                c.get("has_precip_gauge", False)
+                for c in valid_for_blend
+                if c["dist_km"] <= 25.0
+            ),
         }
         return verified_readings, composite
 
@@ -517,16 +600,51 @@ class HyperlocalStationService:
                 "wx_condition": wx_cond,
                 "wx_wmo": wx_wmo,
                 "precip_mmhr": wx_mmhr,
+                "has_precip_gauge": precip_val is not None,
                 "obs_age_min": round(max(0.0, age_min), 1),
             }
         except Exception:
             return None
+
+    def recompute_for_elevation(
+        self,
+        lat: float,
+        lon: float,
+        target_elev_m: float,
+        is_day: Optional[bool] = None,
+        cloud_cover: Optional[float] = None,
+        wind_kmh: Optional[float] = None,
+    ) -> Optional[Tuple[List[HyperlocalStationReading], Optional[Dict[str, Any]]]]:
+        """
+        Pure in-memory recomputation of station composite and readings for a new target
+        elevation or stability state using the cached sector candidates (0 locks, 0 DB/HTTP).
+        """
+        sector = self._sector_key(lat, lon)
+        entry = self._station_cache.get(sector)
+        if not entry:
+            return None
+        if (datetime.now(timezone.utc) - entry["cached_at"]).total_seconds() >= self._station_cache_ttl:
+            return None
+        self._station_cache.move_to_end(sector)
+        return self._compute_composite_and_readings(
+            entry["candidates"],
+            lat,
+            lon,
+            target_elev_m,
+            is_day=is_day,
+            cloud_cover=cloud_cover,
+            wind_kmh=wind_kmh,
+        )
 
     async def fetch_nearby_stations(
         self,
         lat: float,
         lon: float,
         target_elev_m: float = 0.0,
+        persist_bg: bool = True,
+        is_day: Optional[bool] = None,
+        cloud_cover: Optional[float] = None,
+        wind_kmh: Optional[float] = None,
     ) -> Tuple[List[HyperlocalStationReading], Optional[Dict[str, Any]]]:
         sector = self._sector_key(lat, lon)
         now = datetime.now(timezone.utc)
@@ -536,17 +654,32 @@ class HyperlocalStationService:
             if (now - entry["cached_at"]).total_seconds() < self._station_cache_ttl:
                 self._station_cache.move_to_end(sector)
                 return self._compute_composite_and_readings(
-                    entry["candidates"], lat, lon, target_elev_m
+                    entry["candidates"],
+                    lat,
+                    lon,
+                    target_elev_m,
+                    is_day=is_day,
+                    cloud_cover=cloud_cover,
+                    wind_kmh=wind_kmh,
                 )
 
-        lock = self._inflight_locks.setdefault(sector, asyncio.Lock())
+        lock = self._inflight_locks.get(sector)
+        if lock is None:
+            lock = asyncio.Lock()
+            self._inflight_locks[sector] = lock
         async with lock:
             if sector in self._station_cache:
                 entry = self._station_cache[sector]
                 if (now - entry["cached_at"]).total_seconds() < self._station_cache_ttl:
                     self._station_cache.move_to_end(sector)
                     return self._compute_composite_and_readings(
-                        entry["candidates"], lat, lon, target_elev_m
+                        entry["candidates"],
+                        lat,
+                        lon,
+                        target_elev_m,
+                        is_day=is_day,
+                        cloud_cover=cloud_cover,
+                        wind_kmh=wind_kmh,
                     )
 
             raw_candidates: List[Dict[str, Any]] = []
@@ -625,15 +758,16 @@ class HyperlocalStationService:
                                     "wx_condition": wx_cond,
                                     "wx_wmo": wx_wmo,
                                     "precip_mmhr": wx_mmhr,
+                                    "has_precip_gauge": precip_in is not None,
                                     "obs_age_min": round(max(0.0, age_min), 1),
                                 }
                             )
             except Exception:
                 pass
 
-            # 2. If in the US and (<3 METAR candidates OR nearest METAR >20km), fetch NWS Mesonet stations in parallel
+            # 2. If in the US and (<4 METAR candidates OR nearest METAR >15km), fetch NWS Mesonet stations in parallel
             nearest_dist_km = min((c["dist_km"] for c in raw_candidates), default=999.0)
-            need_nws_fallback = len(raw_candidates) < 3 or (settings.zus_accuracy_v2 and nearest_dist_km > 20.0)
+            need_nws_fallback = len(raw_candidates) < 4 or (settings.zus_accuracy_v2 and nearest_dist_km > 15.0)
             if db_manager.is_us_region(lat, lon) and need_nws_fallback:
                 try:
                     pt_key = f"{lat:.2f},{lon:.2f}"
@@ -651,14 +785,14 @@ class HyperlocalStationService:
                                     self._nws_points_cache.popitem(last=False)
 
                     if stations_url:
-                        st_resp = await client.get(stations_url, params={"limit": 5}, timeout=4.5)
+                        st_resp = await client.get(stations_url, params={"limit": 8}, timeout=4.5)
                         if st_resp.status_code == 200:
                             features = st_resp.json().get("features", [])
                             existing_ids = {c["station_id"] for c in raw_candidates}
-                            max_extra = 2 if len(raw_candidates) >= 3 else 3
+                            max_extra = 4 if len(raw_candidates) < 3 else 3
                             to_fetch = [
                                 feat
-                                for feat in features[:4]
+                                for feat in features[:6]
                                 if feat.get("properties", {}).get("stationIdentifier") not in existing_ids
                             ][:max_extra]
                             if to_fetch:
@@ -684,15 +818,40 @@ class HyperlocalStationService:
             # 3. Leave-One-Out MAD Spatial Buddy Check QC
             run_spatial_buddy_qc(raw_candidates)
 
-            # 4. Batch-persist all stations & observations in 1 transaction
-            rel_map = await db_manager.batch_upsert_stations_and_observations(
-                records=raw_candidates,
-                observed_at=now.replace(second=0, microsecond=0),
-            )
-            for c in raw_candidates:
-                rel_score, res_bias_c = rel_map.get(c["station_id"], (1.0, 0.0))
-                c["reliability_score"] = rel_score
-                c["residual_bias_c"] = res_bias_c
+            # 4. Batch-persist all stations & observations in 1 transaction (non-blocking in v3)
+            observed_at = now.replace(second=0, microsecond=0)
+            if settings.zus_accuracy_v3 and persist_bg:
+                for c in raw_candidates:
+                    c.setdefault("reliability_score", 1.0)
+                    c.setdefault("residual_bias_c", 0.0)
+                records_ref = list(raw_candidates)
+                upsert_fn = db_manager.batch_upsert_stations_and_observations
+
+                async def _persist_stations_bg() -> None:
+                    try:
+                        rel_map = await upsert_fn(
+                            records=records_ref,
+                            observed_at=observed_at,
+                        )
+                        for c in records_ref:
+                            rel_score, res_bias_c = rel_map.get(c["station_id"], (1.0, 0.0))
+                            c["reliability_score"] = rel_score
+                            c["residual_bias_c"] = res_bias_c
+                    except Exception:
+                        pass
+
+                task = asyncio.create_task(_persist_stations_bg())
+                self._bg_tasks.add(task)
+                task.add_done_callback(self._bg_tasks.discard)
+            else:
+                rel_map = await db_manager.batch_upsert_stations_and_observations(
+                    records=raw_candidates,
+                    observed_at=observed_at,
+                )
+                for c in raw_candidates:
+                    rel_score, res_bias_c = rel_map.get(c["station_id"], (1.0, 0.0))
+                    c["reliability_score"] = rel_score
+                    c["residual_bias_c"] = res_bias_c
 
             self._station_cache[sector] = {
                 "cached_at": now,
@@ -702,7 +861,13 @@ class HyperlocalStationService:
                 self._station_cache.popitem(last=False)
 
             return self._compute_composite_and_readings(
-                raw_candidates, lat, lon, target_elev_m
+                raw_candidates,
+                lat,
+                lon,
+                target_elev_m,
+                is_day=is_day,
+                cloud_cover=cloud_cover,
+                wind_kmh=wind_kmh,
             )
 
 

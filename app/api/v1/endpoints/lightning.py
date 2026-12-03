@@ -1,8 +1,10 @@
 from datetime import datetime, timezone
+from typing import List, Optional
 from fastapi import APIRouter, Query
 from app.config import settings
-from app.models.weather import LightningTelemetryResponse
+from app.models.weather import LightningStrike, LightningTelemetryResponse
 from app.services.weather_provider import weather_service
+from app.services.lightning_service import lightning_service
 from app.services.http_client import http_pool
 
 router = APIRouter()
@@ -71,11 +73,23 @@ async def get_lightning(
         except Exception:
             pass
 
-    if wmo_code in (96, 99) or cape >= 2500:
+    strikes_24h: int = 0
+    nearest_strike: Optional[LightningStrike] = None
+    recent_strikes: List[LightningStrike] = []
+    if settings.zus_accuracy_v3 and settings.glm_enabled:
+        strikes_24h, nearest_strike, recent_strikes = lightning_service.query_nearby(
+            lat=lat,
+            lon=lon,
+            radius_km=radius_km,
+            window_minutes=60,
+            max_strikes=60,
+        )
+
+    if wmo_code in (96, 99) or cape >= 2500 or (nearest_strike and nearest_strike.distanceKm <= 15.0):
         threat = "Divine Wrath (Severe)"
-    elif wmo_code == 95 or cape >= 1000:
+    elif wmo_code == 95 or cape >= 1000 or (nearest_strike and nearest_strike.distanceKm <= 40.0):
         threat = "High"
-    elif cape >= 300 or lifted_idx < 0:
+    elif cape >= 300 or lifted_idx < 0 or strikes_24h > 0:
         threat = "Moderate"
     elif cape >= 100:
         threat = "Low"
@@ -83,10 +97,10 @@ async def get_lightning(
         threat = "Calm"
 
     return LightningTelemetryResponse(
-        strikesCount24h=0,
-        nearestStrike=None,
+        strikesCount24h=strikes_24h,
+        nearestStrike=nearest_strike,
         stormThreatLevel=threat,
         capeJkg=round(cape, 1),
         liftedIndex=round(lifted_idx, 2),
-        strikes=[],
+        strikes=recent_strikes,
     )

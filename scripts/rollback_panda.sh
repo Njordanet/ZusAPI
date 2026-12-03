@@ -3,15 +3,18 @@ set -euo pipefail
 
 PANDA_HOST="${PANDA_HOST:-panda}"
 KILL_SWITCH_ONLY=0
+V3_KILL_SWITCH_ONLY=0
 RESTORE_DB=""
 
 usage() {
   cat << 'EOF'
-Usage: rollback_panda.sh [--host <host>] [--kill-switch-only] [--restore-db <remote_backup_path>]
+Usage: rollback_panda.sh [--host <host>] [--kill-switch-only] [--v3-kill-switch-only] [--restore-db <remote_backup_path>]
 
 Options:
   --host <host>                     SSH host alias or user@host (default: panda or $PANDA_HOST)
   --kill-switch-only                Instant 2s rollback: set ZUS_ACCURACY_V2=false in ~/zus-api/.env
+                                    and recreate zus-api without rebuilding
+  --v3-kill-switch-only             Instant 2s rollback: set ZUS_ACCURACY_V3=false in ~/zus-api/.env
                                     and recreate zus-api without rebuilding
   --restore-db <remote_backup_path> Optional remote .sql.gz or .sql.gz.enc backup path in ~/zus-backups
                                     to restore into zus-db (skipped by default; migrations are additive)
@@ -31,6 +34,10 @@ while [ "$#" -gt 0 ]; do
       ;;
     --kill-switch-only)
       KILL_SWITCH_ONLY=1
+      shift
+      ;;
+    --v3-kill-switch-only)
+      V3_KILL_SWITCH_ONLY=1
       shift
       ;;
     --restore-db)
@@ -128,6 +135,33 @@ fi
 cd "${REMOTE_APP}"
 docker compose up -d --no-build zus-api
 KS_EOF
+
+  if [ -n "${RESTORE_DB}" ]; then
+    restore_remote_db "${RESTORE_DB}"
+  fi
+  verify_remote_health
+  exit 0
+fi
+
+if [ "${V3_KILL_SWITCH_ONLY}" -eq 1 ]; then
+  echo "⚡ Activating ZUS_ACCURACY_V3=false kill-switch on ${PANDA_HOST}..."
+  ssh "${PANDA_HOST}" 'bash -s' << 'KS3_EOF'
+set -euo pipefail
+REMOTE_APP="${HOME}/zus-api"
+ENV_FILE="${REMOTE_APP}/.env"
+if [ ! -f "${REMOTE_APP}/docker-compose.yml" ]; then
+  echo "❌ ${REMOTE_APP}/docker-compose.yml not found." >&2
+  exit 1
+fi
+touch "${ENV_FILE}"
+if grep -q '^ZUS_ACCURACY_V3=' "${ENV_FILE}"; then
+  sed -i 's/^ZUS_ACCURACY_V3=.*/ZUS_ACCURACY_V3=false/' "${ENV_FILE}"
+else
+  printf '\nZUS_ACCURACY_V3=false\n' >> "${ENV_FILE}"
+fi
+cd "${REMOTE_APP}"
+docker compose up -d --no-build zus-api
+KS3_EOF
 
   if [ -n "${RESTORE_DB}" ]; then
     restore_remote_db "${RESTORE_DB}"

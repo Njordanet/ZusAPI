@@ -21,12 +21,19 @@ from app.models.weather import WeatherAlertModel
 from app.services.db import db_manager
 from app.services.doppler_service import doppler_service
 from app.services.http_client import http_pool
+from app.services.station_service import station_service
 from app.services.weather_provider import weather_service
 
 logger = logging.getLogger("zus.push_worker")
 
 # 90-minute storm cooldown window
 COOLDOWN_SECONDS = 90 * 60
+
+# 12-hour cooldown window for ambient alerts (freeze, AQI, wind)
+AMBIENT_COOLDOWN_SECONDS = 12 * 3600
+
+# Max age (seconds) for cached WeatherResponse reused by push worker
+PUSH_WEATHER_CACHE_MAX_AGE_SECONDS = 30 * 60
 
 # Precipitation sensitivity thresholds
 PRECIP_SENSITIVITY_THRESHOLDS = {
@@ -272,6 +279,140 @@ def _build_briefing_message(
     }
 
 
+def _lookup_cached_cell_weather(
+    cell_lat: float,
+    cell_lon: float,
+    sub_list: List[Dict[str, Any]],
+    now_utc: datetime,
+) -> Optional[Any]:
+    """
+    Returns a fresh (< 30 min) cached WeatherResponse from weather_service._cache
+    for this spatial cell or nearby subscriber coordinates without triggering network I/O.
+    """
+    cache = getattr(weather_service, "_cache", None)
+    if not cache:
+        return None
+
+    candidate_keys: List[str] = [f"{cell_lat:.2f}:{cell_lon:.2f}"]
+    for s in sub_list:
+        try:
+            sk = f"{float(s['lat']):.2f}:{float(s['lon']):.2f}"
+            if sk not in candidate_keys:
+                candidate_keys.append(sk)
+        except Exception:
+            continue
+
+    def _fresh_wx(entry: Any) -> Optional[Any]:
+        if not isinstance(entry, dict):
+            return None
+        cached_at = entry.get("cached_at")
+        wx_obj = entry.get("data")
+        if not isinstance(cached_at, datetime) or wx_obj is None or not hasattr(wx_obj, "current"):
+            return None
+        if (now_utc - cached_at).total_seconds() < PUSH_WEATHER_CACHE_MAX_AGE_SECONDS:
+            return wx_obj
+        return None
+
+    for ck in candidate_keys:
+        wx_obj = _fresh_wx(cache.get(ck))
+        if wx_obj is not None:
+            return wx_obj
+
+    for ck, entry in list(cache.items()):
+        if not isinstance(ck, str) or ":" not in ck:
+            continue
+        try:
+            k_lat_s, k_lon_s = ck.split(":", 1)
+            if abs(float(k_lat_s) - cell_lat) <= 0.05 and abs(float(k_lon_s) - cell_lon) <= 0.05:
+                wx_obj = _fresh_wx(entry)
+                if wx_obj is not None:
+                    return wx_obj
+        except Exception:
+            continue
+
+    return None
+
+
+def _extract_doppler_context(
+    cell_lat: float,
+    cell_lon: float,
+    cached_wx: Optional[Any],
+    now_utc: datetime,
+) -> Optional[Dict[str, Any]]:
+    """
+    Builds keyword context for doppler_service.get_point_nowcast from cached
+    WeatherResponse or station_service._station_cache when available.
+    Returns None if no live cached context exists.
+    """
+    if cached_wx is not None and getattr(cached_wx, "current", None) is not None:
+        cur = cached_wx.current
+        return {
+            "temp_c": cur.temperature,
+            "dewpoint_c": cur.dewPoint,
+            "station_wet": bool(cur.localStationWx),
+            "station_checked": bool(
+                cur.localStationName and (cur.localStationDistanceKm or 99.0) <= 35.0
+            ),
+            "precip_type": cur.precipType,
+        }
+
+    st_cache = getattr(station_service, "_station_cache", None)
+    if not st_cache:
+        return None
+
+    sector_key = f"{cell_lat:.2f}:{cell_lon:.2f}"
+    st_entry = st_cache.get(sector_key)
+    if not isinstance(st_entry, dict):
+        return None
+    cached_at = st_entry.get("cached_at")
+    ttl = float(getattr(station_service, "_station_cache_ttl", 300.0))
+    if not isinstance(cached_at, datetime) or (now_utc - cached_at).total_seconds() >= ttl:
+        return None
+
+    candidates = st_entry.get("candidates") or []
+    if not candidates:
+        return None
+
+    _, st_comp = station_service._compute_composite_and_readings(
+        candidates, cell_lat, cell_lon, 0.0
+    )
+    if not st_comp:
+        return None
+
+    return {
+        "temp_c": st_comp.get("temperature_c"),
+        "dewpoint_c": st_comp.get("dewpoint_c"),
+        "station_wet": bool(st_comp.get("wx_condition") is not None or st_comp.get("wx_string")),
+        "station_checked": bool((st_comp.get("closest_distance_km") or 99.0) <= 35.0),
+        "precip_type": None,
+    }
+
+
+def _format_wind_speed(speed_kmh: float, wind_unit: str) -> Tuple[int, str]:
+    unit = str(wind_unit or "mph").strip().lower()
+    if unit == "kmh":
+        return int(round(speed_kmh)), "km/h"
+    if unit == "kt":
+        return int(round(speed_kmh * 0.539957)), "kt"
+    if unit == "ms":
+        return int(round(speed_kmh / 3.6)), "m/s"
+    return int(round(speed_kmh * 0.621371)), "mph"
+
+
+def _aqi_fallback_category(us_aqi: int) -> str:
+    if us_aqi >= 301:
+        return "Hazardous"
+    if us_aqi >= 201:
+        return "Very Unhealthy"
+    if us_aqi >= 151:
+        return "Unhealthy"
+    if us_aqi >= 101:
+        return "Unhealthy for Sensitive Groups"
+    if us_aqi >= 51:
+        return "Moderate"
+    return "Good"
+
+
 class PushWorker:
     """
     Scalable O(1) Spatial Cell Push Notification & Anti-Spam Engine:
@@ -406,6 +547,18 @@ class PushWorker:
             )
             conn.execute(
                 "CREATE INDEX IF NOT EXISTS idx_dispatched_briefings_date ON dispatched_briefings (local_date);"
+            )
+
+            # 3b. Dispatched ambient alerts ledger (12h cooldown per (device_id, alert_type))
+            conn.execute(
+                """
+                CREATE TABLE IF NOT EXISTS dispatched_ambient_alerts (
+                    device_id TEXT NOT NULL,
+                    alert_type TEXT NOT NULL,
+                    dispatched_at TEXT NOT NULL,
+                    PRIMARY KEY (device_id, alert_type)
+                );
+                """
             )
 
             # 4. Device precipitation notification history (for 90-min cooldown tracking)
@@ -712,6 +865,10 @@ class PushWorker:
 
             # 1. Fetch active subscriptions and group by unique cell
             def _load_subs_and_states():
+                nws_cutoff_iso = (now_utc - timedelta(days=14)).isoformat()
+                briefings_cutoff_date = (now_utc.date() - timedelta(days=10)).strftime("%Y-%m-%d")
+                ambient_cutoff_iso = (now_utc - timedelta(hours=12)).isoformat()
+
                 with self._get_connection() as conn:
                     subs = conn.execute(
                         """
@@ -744,19 +901,47 @@ class PushWorker:
                     for row in conn.execute("SELECT device_id, last_precip_notified_at FROM device_precip_history"):
                         dev_history[row["device_id"]] = row["last_precip_notified_at"]
 
-                    # Load dispatched NWS alerts
+                    # Load dispatched NWS alerts (last 14 days)
                     dispatched_alerts: Set[Tuple[str, str]] = set()
-                    for row in conn.execute("SELECT device_id, alert_id FROM dispatched_nws_alerts"):
+                    for row in conn.execute(
+                        "SELECT device_id, alert_id FROM dispatched_nws_alerts WHERE dispatched_at >= ?",
+                        (nws_cutoff_iso,),
+                    ):
                         dispatched_alerts.add((row["device_id"], row["alert_id"]))
 
-                    # Load dispatched briefings
+                    # Load dispatched briefings (last 10 days)
                     dispatched_briefings: Set[Tuple[str, str, str]] = set()
-                    for row in conn.execute("SELECT device_id, briefing_type, local_date FROM dispatched_briefings"):
+                    for row in conn.execute(
+                        "SELECT device_id, briefing_type, local_date FROM dispatched_briefings WHERE local_date >= ?",
+                        (briefings_cutoff_date,),
+                    ):
                         dispatched_briefings.add((row["device_id"], row["briefing_type"], row["local_date"]))
 
-                    return [dict(s) for s in subs], c_states, dev_history, dispatched_alerts, dispatched_briefings
+                    # Load dispatched ambient alerts (last 12 hours)
+                    dispatched_ambient_map: Dict[Tuple[str, str], str] = {}
+                    for row in conn.execute(
+                        "SELECT device_id, alert_type, dispatched_at FROM dispatched_ambient_alerts WHERE dispatched_at >= ?",
+                        (ambient_cutoff_iso,),
+                    ):
+                        dispatched_ambient_map[(row["device_id"], row["alert_type"])] = row["dispatched_at"]
 
-            raw_subs, cell_states_map, dev_history_map, dispatched_nws_set, dispatched_briefings_set = await asyncio.to_thread(_load_subs_and_states)
+                    return (
+                        [dict(s) for s in subs],
+                        c_states,
+                        dev_history,
+                        dispatched_alerts,
+                        dispatched_briefings,
+                        dispatched_ambient_map,
+                    )
+
+            (
+                raw_subs,
+                cell_states_map,
+                dev_history_map,
+                dispatched_nws_set,
+                dispatched_briefings_set,
+                dispatched_ambient_map,
+            ) = await asyncio.to_thread(_load_subs_and_states)
 
             if not raw_subs:
                 self._last_run_duration_ms = round((time.perf_counter() - start_t) * 1000.0, 2)
@@ -776,9 +961,6 @@ class PushWorker:
 
             messages_to_dispatch: List[Dict[str, Any]] = []
             updated_cell_states: Dict[str, Tuple[str, str, Optional[str]]] = {}
-            new_device_precip_notifications: Dict[str, str] = {}
-            new_dispatched_nws_alerts: List[Tuple[str, str, str]] = []
-            new_dispatched_briefings: List[Tuple[str, str, str, str]] = []
 
             # Clean expired cell alert caches (> 5 minutes)
             now_ts = time.time()
@@ -787,13 +969,14 @@ class PushWorker:
             }
 
             client = http_pool.get_client()
+            now_iso = now_utc.isoformat()
 
             # 2. Iterate each unique cell (O(1) Doppler evaluation per cell)
             for (cell_lat, cell_lon), sub_list in cells.items():
                 cell_key = f"{cell_lat:.4f},{cell_lon:.4f}"
                 curr_cell_info = cell_states_map.get(cell_key, {
                     "state": "IDLE",
-                    "state_updated_at": now_utc.isoformat(),
+                    "state_updated_at": now_iso,
                     "rain_stopped_at": None,
                 })
                 current_cell_state = curr_cell_info["state"]
@@ -804,9 +987,16 @@ class PushWorker:
                     except Exception:
                         rain_stopped_dt = None
 
+                # Reuse fresh cached weather / station context when available (zero extra network calls)
+                cached_wx = _lookup_cached_cell_weather(cell_lat, cell_lon, sub_list, now_utc)
+                doppler_ctx = _extract_doppler_context(cell_lat, cell_lon, cached_wx, now_utc)
+
                 # Fetch in-memory Doppler radar telemetry in O(1) RAM time
                 try:
-                    telemetry = await doppler_service.get_point_nowcast(cell_lat, cell_lon)
+                    if doppler_ctx:
+                        telemetry = await doppler_service.get_point_nowcast(cell_lat, cell_lon, **doppler_ctx)
+                    else:
+                        telemetry = await doppler_service.get_point_nowcast(cell_lat, cell_lon)
                 except Exception as e:
                     logger.warning(f"Failed to query doppler telemetry for cell {cell_key}: {e}")
                     telemetry = None
@@ -886,7 +1076,7 @@ class PushWorker:
 
                     # Persist updated cell state
                     rain_stopped_str = rain_stopped_dt.isoformat() if rain_stopped_dt else None
-                    updated_cell_states[cell_key] = (new_state, now_utc.isoformat(), rain_stopped_str)
+                    updated_cell_states[cell_key] = (new_state, now_iso, rain_stopped_str)
 
                     # Anti-bounce rule: suppress Tier A rain onset if Tier B severe alert is active in this cell
                     if trigger_precip_onset and cell_has_active_severe:
@@ -895,8 +1085,20 @@ class PushWorker:
 
                     # Evaluate subscribers for Tier A onset
                     if trigger_precip_onset and onset_minute is not None:
-                        # Determine rain intensity label
-                        if max_upcoming_rate >= 6.0:
+                        raw_phase = (
+                            (
+                                getattr(telemetry, "radarPrecipPhase", None)
+                                or (doppler_ctx.get("precip_type") if doppler_ctx else None)
+                                or ""
+                            )
+                            .strip()
+                            .lower()
+                        )
+                        if raw_phase == "snow":
+                            intensity_label = "Snow"
+                        elif raw_phase in ("sleet", "mix", "wintry_mix", "freezing_rain", "ice", "hail"):
+                            intensity_label = "Wintry mix"
+                        elif max_upcoming_rate >= 6.0:
                             intensity_label = "Heavy rain"
                         elif max_upcoming_rate >= 1.5:
                             intensity_label = "Moderate rain"
@@ -962,9 +1164,10 @@ class PushWorker:
                                 },
                                 "device_id": dev_id,
                                 "is_severe": False,
+                                "dedup_kind": "precip",
+                                "dedup_key": dev_id,
                             })
-                            new_device_precip_notifications[dev_id] = now_utc.isoformat()
-                            dev_history_map[dev_id] = now_utc.isoformat()
+                            dev_history_map[dev_id] = now_iso
 
                 # -------------------------------------------------------------
                 # Tier B: Critical & Severe Safety (NWS Warnings)
@@ -1015,13 +1218,15 @@ class PushWorker:
                             },
                             "device_id": dev_id,
                             "is_severe": True,
+                            "dedup_kind": "nws",
+                            "dedup_key": dedup_key,
                         })
                         dispatched_nws_set.add(dedup_key)
-                        new_dispatched_nws_alerts.append((dev_id, alert.id, now_utc.isoformat()))
 
                 # -------------------------------------------------------------
                 # Tier D: Daily Briefings (Morning Briefing & Evening Outlook)
                 # -------------------------------------------------------------
+                cell_wx: Optional[Any] = cached_wx
                 cell_due_briefings: List[Tuple[Dict[str, Any], str, str]] = []
                 for sub in sub_list:
                     dev_id = sub["device_id"]
@@ -1076,19 +1281,182 @@ class PushWorker:
                         wx = None
 
                     if wx is not None:
+                        cell_wx = wx
                         for sub, b_type, due_date in cell_due_briefings:
                             dev_id = sub["device_id"]
                             msg = _build_briefing_message(wx, sub, b_type, due_date, cell_lat, cell_lon)
                             if msg:
+                                msg["dedup_kind"] = "briefing"
+                                msg["dedup_key"] = (dev_id, b_type, due_date)
                                 messages_to_dispatch.append(msg)
                                 dispatched_briefings_set.add((dev_id, b_type, due_date))
-                                new_dispatched_briefings.append((dev_id, b_type, due_date, now_utc.isoformat()))
-                                briefing_dispatches += 1
 
-            # 3. Persist state updates and ledgers to SQLite
-            def _persist_cycle_data():
+                # -------------------------------------------------------------
+                # Tier C: Ambient Alerts (Freeze, Air Quality, High Wind)
+                # Uses only cached (<30m) or briefing-resolved WeatherResponse.
+                # -------------------------------------------------------------
+                if settings.zus_accuracy_v3 and cell_wx is not None and getattr(cell_wx, "current", None) is not None:
+                    has_ambient_interest = any(
+                        bool(s.get("freeze_alert_enabled", 1))
+                        or bool(s.get("aqi_alert_enabled", 1))
+                        or (int(s["wind_alert_threshold_mph"]) if s.get("wind_alert_threshold_mph") is not None else 35) > 0
+                        for s in sub_list
+                    )
+                    if has_ambient_interest:
+                        cur_wx = cell_wx.current
+                        next_12h_temps = [
+                            float(h.temperature)
+                            for h in (getattr(cell_wx, "hourly", None) or [])
+                            if getattr(h, "temperature", None) is not None
+                            and getattr(h, "time", None) is not None
+                            and (
+                                now_utc - timedelta(minutes=59)
+                                <= (h.time.replace(tzinfo=timezone.utc) if h.time.tzinfo is None else h.time)
+                                <= now_utc + timedelta(hours=12)
+                            )
+                        ]
+                        min_12h_c: Optional[float] = min(next_12h_temps) if next_12h_temps else None
+                        cur_temp_c = float(cur_wx.temperature)
+                        cur_aqi = getattr(cur_wx, "usAqi", None)
+                        peak_kmh = max(float(cur_wx.windSpeed or 0.0), float(cur_wx.windGust or 0.0))
+                        peak_mph = peak_kmh * 0.621371
+
+                        def _ambient_on_cooldown(d_id: str, a_type: str) -> bool:
+                            prev_iso = dispatched_ambient_map.get((d_id, a_type))
+                            if not prev_iso:
+                                return False
+                            try:
+                                prev_dt = datetime.fromisoformat(prev_iso)
+                                return (now_utc - prev_dt).total_seconds() < AMBIENT_COOLDOWN_SECONDS
+                            except Exception:
+                                return True
+
+                        for sub in sub_list:
+                            dev_id = sub["device_id"]
+                            token = sub.get("expo_push_token")
+                            tz_name = sub.get("timezone") or "UTC"
+                            city_label = sub.get("city") or "Current Location"
+                            in_dnd = bool(sub.get("dnd_enabled")) and is_in_dnd_window(
+                                now_utc,
+                                tz_name,
+                                sub.get("dnd_start_time", "22:00"),
+                                sub.get("dnd_end_time", "07:00"),
+                            )
+
+                            # 1. Freeze / Frost Advisory
+                            if (
+                                sub.get("freeze_alert_enabled", 1)
+                                and min_12h_c is not None
+                                and min_12h_c <= 0.0
+                                and (cur_temp_c > 0.5 or min_12h_c <= -2.0)
+                                and not _ambient_on_cooldown(dev_id, "freeze")
+                            ):
+                                if in_dnd:
+                                    suppressed_dnd += 1
+                                else:
+                                    t_unit = "C" if str(sub.get("temp_unit") or "F").strip().upper() == "C" else "F"
+                                    min_disp = convert_temp_c(min_12h_c, t_unit)
+                                    messages_to_dispatch.append({
+                                        "to": token,
+                                        "title": "Freeze Advisory",
+                                        "body": f"Temperatures dropping to {min_disp}°{t_unit} over the next 12 hours in {city_label}.",
+                                        "sound": "default",
+                                        "priority": "default",
+                                        "interruptionLevel": "active",
+                                        "channelId": "weather-alerts",
+                                        "data": {
+                                            "type": "ambient_freeze",
+                                            "alert_type": "freeze",
+                                            "min_temp_c": round(min_12h_c, 1),
+                                            "temp_unit": t_unit,
+                                            "cell": [cell_lat, cell_lon],
+                                        },
+                                        "device_id": dev_id,
+                                        "is_severe": False,
+                                        "dedup_kind": "ambient",
+                                        "dedup_key": (dev_id, "freeze"),
+                                    })
+                                    dispatched_ambient_map[(dev_id, "freeze")] = now_iso
+
+                            # 2. Air Quality Advisory (US AQI >= 101)
+                            if (
+                                sub.get("aqi_alert_enabled", 1)
+                                and cur_aqi is not None
+                                and cur_aqi >= 101
+                                and not _ambient_on_cooldown(dev_id, "aqi")
+                            ):
+                                if in_dnd:
+                                    suppressed_dnd += 1
+                                else:
+                                    aqi_int = int(cur_aqi)
+                                    aqi_cat = getattr(cur_wx, "aqiCategory", None) or _aqi_fallback_category(aqi_int)
+                                    messages_to_dispatch.append({
+                                        "to": token,
+                                        "title": "Air Quality Advisory",
+                                        "body": f"US AQI {aqi_int} — {aqi_cat} in {city_label}.",
+                                        "sound": "default",
+                                        "priority": "default",
+                                        "interruptionLevel": "active",
+                                        "channelId": "weather-alerts",
+                                        "data": {
+                                            "type": "ambient_aqi",
+                                            "alert_type": "aqi",
+                                            "us_aqi": aqi_int,
+                                            "aqi_category": aqi_cat,
+                                            "cell": [cell_lat, cell_lon],
+                                        },
+                                        "device_id": dev_id,
+                                        "is_severe": False,
+                                        "dedup_kind": "ambient",
+                                        "dedup_key": (dev_id, "aqi"),
+                                    })
+                                    dispatched_ambient_map[(dev_id, "aqi")] = now_iso
+
+                            # 3. High Wind Alert
+                            raw_wt = sub.get("wind_alert_threshold_mph")
+                            wind_thresh_mph = int(raw_wt) if raw_wt is not None else 35
+                            if (
+                                wind_thresh_mph > 0
+                                and peak_mph >= wind_thresh_mph
+                                and not _ambient_on_cooldown(dev_id, "wind")
+                            ):
+                                if in_dnd:
+                                    suppressed_dnd += 1
+                                else:
+                                    wind_val, wind_unit_label = _format_wind_speed(
+                                        peak_kmh, sub.get("wind_unit") or "mph"
+                                    )
+                                    if (cur_wx.windGust or 0.0) > (cur_wx.windSpeed or 0.0):
+                                        wind_body = f"Wind gusts up to {wind_val} {wind_unit_label} in {city_label}."
+                                    else:
+                                        wind_body = f"Sustained winds of {wind_val} {wind_unit_label} in {city_label}."
+                                    messages_to_dispatch.append({
+                                        "to": token,
+                                        "title": "High Wind Alert",
+                                        "body": wind_body,
+                                        "sound": "default",
+                                        "priority": "default",
+                                        "interruptionLevel": "active",
+                                        "channelId": "weather-alerts",
+                                        "data": {
+                                            "type": "ambient_wind",
+                                            "alert_type": "wind",
+                                            "wind_mph": round(peak_mph, 1),
+                                            "wind_unit": sub.get("wind_unit") or "mph",
+                                            "cell": [cell_lat, cell_lon],
+                                        },
+                                        "device_id": dev_id,
+                                        "is_severe": False,
+                                        "dedup_kind": "ambient",
+                                        "dedup_key": (dev_id, "wind"),
+                                    })
+                                    dispatched_ambient_map[(dev_id, "wind")] = now_iso
+
+            # 3. Persist radar hysteresis cell_precip_state immediately before dispatch
+            def _persist_cell_states():
+                if not updated_cell_states:
+                    return
                 with self._get_connection() as conn:
-                    # Update cell states
                     for c_k, (st, st_up, r_st) in updated_cell_states.items():
                         conn.execute(
                             """
@@ -1101,54 +1469,17 @@ class PushWorker:
                             """,
                             (c_k, st, st_up, r_st),
                         )
-
-                    # Update device precip notifications
-                    for d_id, t_iso in new_device_precip_notifications.items():
-                        conn.execute(
-                            """
-                            INSERT INTO device_precip_history (device_id, last_precip_notified_at)
-                            VALUES (?, ?)
-                            ON CONFLICT(device_id) DO UPDATE SET
-                                last_precip_notified_at = excluded.last_precip_notified_at;
-                            """,
-                            (d_id, t_iso),
-                        )
-
-                    # Insert dispatched NWS alerts
-                    for d_id, a_id, t_iso in new_dispatched_nws_alerts:
-                        conn.execute(
-                            """
-                            INSERT OR IGNORE INTO dispatched_nws_alerts (device_id, alert_id, dispatched_at)
-                            VALUES (?, ?, ?);
-                            """,
-                            (d_id, a_id, t_iso),
-                        )
-
-                    # Insert dispatched briefings
-                    for d_id, b_type, l_date, t_iso in new_dispatched_briefings:
-                        conn.execute(
-                            """
-                            INSERT OR IGNORE INTO dispatched_briefings (device_id, briefing_type, local_date, dispatched_at)
-                            VALUES (?, ?, ?, ?);
-                            """,
-                            (d_id, b_type, l_date, t_iso),
-                        )
-
-                    # Prune rows older than 10 days
-                    cutoff_date = (now_utc.date() - timedelta(days=10)).strftime("%Y-%m-%d")
-                    conn.execute("DELETE FROM dispatched_briefings WHERE local_date < ?", (cutoff_date,))
-
                     conn.commit()
 
-            await asyncio.to_thread(_persist_cycle_data)
+            await asyncio.to_thread(_persist_cell_states)
 
             # 4. Batch Dispatch to Expo Push API in chunks of up to 100
             real_expo_payloads: List[Dict[str, Any]] = []
+            payload_msgs: List[Dict[str, Any]] = []
+            non_payload_msgs: List[Dict[str, Any]] = []
             for msg in messages_to_dispatch:
                 tok = msg.get("to")
-                dispatched_count += 1
-                # Check for live token format
-                if tok and isinstance(tok, str) and (tok.startswith("ExponentPushToken[") or tok.startswith("ExpoPushToken[")):
+                if _is_valid_expo_token(tok):
                     payload = {
                         "to": tok,
                         "title": msg["title"],
@@ -1160,11 +1491,101 @@ class PushWorker:
                         "data": msg["data"],
                     }
                     real_expo_payloads.append(payload)
+                    payload_msgs.append(msg)
+                else:
+                    non_payload_msgs.append(msg)
 
+            failed_indices: Set[int] = set()
             if real_expo_payloads:
-                await self._dispatch_expo_batches(client, real_expo_payloads)
+                dispatch_res = await self._dispatch_expo_batches(client, real_expo_payloads)
+                if dispatch_res is not None:
+                    failed_indices = set(dispatch_res)
 
-            # 5. Record run statistics
+            delivered_msgs: List[Dict[str, Any]] = list(non_payload_msgs)
+            for idx, msg in enumerate(payload_msgs):
+                if idx not in failed_indices:
+                    delivered_msgs.append(msg)
+
+            dispatched_count = len(delivered_msgs)
+            briefing_dispatches = sum(1 for m in delivered_msgs if m.get("dedup_kind") == "briefing")
+            ambient_dispatches = sum(1 for m in delivered_msgs if m.get("dedup_kind") == "ambient")
+
+            # 5. Commit dedup ledgers ONLY for messages whose Expo batch did not fail
+            delivered_precip: Dict[str, str] = {}
+            delivered_nws: List[Tuple[str, str, str]] = []
+            delivered_briefings: List[Tuple[str, str, str, str]] = []
+            delivered_ambient: List[Tuple[str, str, str]] = []
+
+            for msg in delivered_msgs:
+                d_kind = msg.get("dedup_kind")
+                d_key = msg.get("dedup_key")
+                if not d_kind or d_key is None:
+                    continue
+                if d_kind == "precip":
+                    delivered_precip[str(d_key)] = now_iso
+                elif d_kind == "nws":
+                    d_id, a_id = d_key
+                    delivered_nws.append((d_id, a_id, now_iso))
+                elif d_kind == "briefing":
+                    d_id, b_type, l_date = d_key
+                    delivered_briefings.append((d_id, b_type, l_date, now_iso))
+                elif d_kind == "ambient":
+                    d_id, a_type = d_key
+                    delivered_ambient.append((d_id, a_type, now_iso))
+
+            def _persist_delivered_ledgers():
+                with self._get_connection() as conn:
+                    for d_id, t_iso in delivered_precip.items():
+                        conn.execute(
+                            """
+                            INSERT INTO device_precip_history (device_id, last_precip_notified_at)
+                            VALUES (?, ?)
+                            ON CONFLICT(device_id) DO UPDATE SET
+                                last_precip_notified_at = excluded.last_precip_notified_at;
+                            """,
+                            (d_id, t_iso),
+                        )
+
+                    for d_id, a_id, t_iso in delivered_nws:
+                        conn.execute(
+                            """
+                            INSERT OR IGNORE INTO dispatched_nws_alerts (device_id, alert_id, dispatched_at)
+                            VALUES (?, ?, ?);
+                            """,
+                            (d_id, a_id, t_iso),
+                        )
+
+                    for d_id, b_type, l_date, t_iso in delivered_briefings:
+                        conn.execute(
+                            """
+                            INSERT OR IGNORE INTO dispatched_briefings (device_id, briefing_type, local_date, dispatched_at)
+                            VALUES (?, ?, ?, ?);
+                            """,
+                            (d_id, b_type, l_date, t_iso),
+                        )
+
+                    for d_id, a_type, t_iso in delivered_ambient:
+                        conn.execute(
+                            """
+                            INSERT INTO dispatched_ambient_alerts (device_id, alert_type, dispatched_at)
+                            VALUES (?, ?, ?)
+                            ON CONFLICT(device_id, alert_type) DO UPDATE SET
+                                dispatched_at = excluded.dispatched_at;
+                            """,
+                            (d_id, a_type, t_iso),
+                        )
+
+                    # Prune expired ledger rows
+                    cutoff_date = (now_utc.date() - timedelta(days=10)).strftime("%Y-%m-%d")
+                    conn.execute("DELETE FROM dispatched_briefings WHERE local_date < ?", (cutoff_date,))
+                    ambient_prune_iso = (now_utc - timedelta(days=2)).isoformat()
+                    conn.execute("DELETE FROM dispatched_ambient_alerts WHERE dispatched_at < ?", (ambient_prune_iso,))
+
+                    conn.commit()
+
+            await asyncio.to_thread(_persist_delivered_ledgers)
+
+            # 6. Record run statistics
             self._recent_dispatches = dispatched_count
             self._recent_briefing_dispatches = briefing_dispatches
             self._recent_suppressed_dnd = suppressed_dnd
@@ -1176,33 +1597,60 @@ class PushWorker:
                 "evaluated_cells": len(cells),
                 "dispatched": dispatched_count,
                 "briefing_dispatches": briefing_dispatches,
+                "ambient_dispatches": ambient_dispatches,
                 "suppressed_dnd": suppressed_dnd,
                 "suppressed_cooldown": suppressed_cooldown,
                 "suppressed_severe_active": suppressed_severe_active,
                 "duration_ms": self._last_run_duration_ms,
             }
 
-    async def _dispatch_expo_batches(self, client: httpx.AsyncClient, payloads: List[Dict[str, Any]]):
+    async def _dispatch_expo_batches(
+        self, client: httpx.AsyncClient, payloads: List[Dict[str, Any]]
+    ) -> Set[int]:
         """
         Dispatches push payloads in batches of up to 100 to Expo Push API.
+        Returns the set of payload indices whose batch failed with HTTP >= 500, 429,
+        or a network exception so callers can retry safely without committing dedup.
         """
+        failed_indices: Set[int] = set()
+        expo_headers = {
+            "Accept": "application/json",
+            "Accept-Encoding": "gzip, deflate",
+            "Content-Type": "application/json",
+        }
         for i in range(0, len(payloads), 100):
             chunk = payloads[i : i + 100]
+            chunk_indices = range(i, i + len(chunk))
             try:
-                resp = await client.post(
-                    "https://exp.host/--/api/v2/push/send",
-                    json=chunk,
-                    headers={
-                        "Accept": "application/json",
-                        "Accept-Encoding": "gzip, deflate",
-                        "Content-Type": "application/json",
-                    },
-                    timeout=10.0,
-                )
-                if resp.status_code != 200:
+                try:
+                    resp = await client.post(
+                        "https://exp.host/--/api/v2/push/send",
+                        json=chunk,
+                        headers=expo_headers,
+                        timeout=10.0,
+                    )
+                except RuntimeError as loop_err:
+                    if "event loop is closed" not in str(loop_err).lower():
+                        raise
+                    http_pool._client = None
+                    client = http_pool.get_client()
+                    resp = await client.post(
+                        "https://exp.host/--/api/v2/push/send",
+                        json=chunk,
+                        headers=expo_headers,
+                        timeout=10.0,
+                    )
+                if resp.status_code == 429 or resp.status_code >= 500:
+                    logger.warning(
+                        f"Expo push batch HTTP {resp.status_code} (retryable): {resp.text[:200]}"
+                    )
+                    failed_indices.update(chunk_indices)
+                elif resp.status_code != 200:
                     logger.warning(f"Expo push batch HTTP {resp.status_code}: {resp.text[:200]}")
             except Exception as e:
                 logger.warning(f"Failed to deliver Expo push batch: {e}")
+                failed_indices.update(chunk_indices)
+        return failed_indices
 
 
 push_worker = PushWorker()

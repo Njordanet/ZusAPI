@@ -1,6 +1,13 @@
-from typing import Optional
+import asyncio
+from typing import List, Optional
 from fastapi import APIRouter, Query, HTTPException
-from app.models.weather import WeatherResponse
+from app.models.weather import (
+    BatchLocationItem,
+    BatchWeatherCard,
+    BatchWeatherRequest,
+    BatchWeatherResponse,
+    WeatherResponse,
+)
 from app.services.weather_provider import weather_service
 
 router = APIRouter()
@@ -65,6 +72,7 @@ def _apply_weather_transforms(
             c.tempMin = _convert_or_keep(_c_to_f(c.tempMin), c.tempMin)
             c.tempMax = _convert_or_keep(_c_to_f(c.tempMax), c.tempMax)
             c.dewPoint = _c_to_f(c.dewPoint)
+            c.wetBulbTemperature = _c_to_f(c.wetBulbTemperature)
             c.visibility = round(c.visibility * 0.621371, 1)
         c.windSpeed = _convert_or_keep(_kmh_to_unit(c.windSpeed, unit_mode), 0.0)
         c.windGust = _kmh_to_unit(c.windGust, unit_mode)
@@ -80,6 +88,7 @@ def _apply_weather_transforms(
                 h.dewPoint = _c_to_f(h.dewPoint)
                 h.dewMin = _c_to_f(h.dewMin)
                 h.dewMax = _c_to_f(h.dewMax)
+                h.wetBulbTemperature = _c_to_f(h.wetBulbTemperature)
                 if h.visibilityKm is not None:
                     h.visibilityKm = round(h.visibilityKm * 0.621371, 2)
             h.windSpeed = _convert_or_keep(_kmh_to_unit(h.windSpeed, unit_mode), 0.0)
@@ -116,3 +125,78 @@ async def get_weather(
         return _apply_weather_transforms(data, units=units, exclude=exclude, hours=hours)
     except Exception as e:
         raise HTTPException(status_code=502, detail=f"Failed to fetch meteorological data: {str(e)}")
+
+
+@router.post(
+    "/weather/batch",
+    response_model=BatchWeatherResponse,
+    summary="Fetch compact weather cards for up to 15 locations concurrently",
+)
+async def get_weather_batch(req: BatchWeatherRequest):
+    if not req.locations:
+        return BatchWeatherResponse(items=[])
+
+    sem = asyncio.Semaphore(5)
+
+    async def _fetch_one(loc: BatchLocationItem) -> BatchWeatherCard:
+        async with sem:
+            raw = await weather_service.get_forecast(
+                latitude=loc.lat,
+                longitude=loc.lon,
+                city_name=loc.city,
+            )
+            transformed = _apply_weather_transforms(
+                raw,
+                units=req.units,
+                exclude=None,
+                hours=1,
+            )
+            cur = transformed.current
+            wmo_code = (
+                cur.observedWeatherCode
+                if cur.observedWeatherCode is not None
+                else (transformed.hourly[0].wmoCode if transformed.hourly else 0)
+            )
+            return BatchWeatherCard(
+                id=loc.id,
+                lat=loc.lat,
+                lon=loc.lon,
+                cityName=cur.cityName or loc.city,
+                temperature=cur.temperature,
+                feelsLike=cur.feelsLike,
+                tempMin=cur.tempMin,
+                tempMax=cur.tempMax,
+                condition=cur.condition,
+                wmoCode=wmo_code,
+                isDay=cur.isDay,
+                timezone=transformed.timezone,
+                utcOffsetSeconds=transformed.utcOffsetSeconds,
+                precipIntensityMmHr=cur.precipIntensityMmHr,
+                precipType=cur.precipType,
+                nowcastSummary=cur.nowcastSummary,
+                alertsCount=len(transformed.alerts),
+                localStationName=cur.localStationName,
+                nearestLightningKm=cur.nearestLightningKm,
+                cached=transformed.cached,
+            )
+
+    results = await asyncio.gather(
+        *(_fetch_one(loc) for loc in req.locations),
+        return_exceptions=True,
+    )
+    cards: List[BatchWeatherCard] = []
+    first_err: Optional[Exception] = None
+    for res in results:
+        if isinstance(res, Exception):
+            if first_err is None:
+                first_err = res
+            continue
+        cards.append(res)
+
+    if not cards and first_err is not None:
+        raise HTTPException(
+            status_code=502,
+            detail=f"Failed to fetch meteorological data: {str(first_err)}",
+        )
+
+    return BatchWeatherResponse(items=cards)

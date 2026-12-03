@@ -1,4 +1,5 @@
 import asyncio
+from typing import List, Set, Tuple
 from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.middleware.gzip import GZipMiddleware
@@ -9,7 +10,24 @@ from app.api.v1.endpoints import standard
 from app.services.db import db_manager
 from app.services.weather_provider import weather_service
 from app.services.doppler_service import doppler_service
+from app.services.mrms_dualpol_service import mrms_dualpol_service
+from app.services.lightning_service import lightning_service
 from app.services.http_client import http_pool
+
+BENCHMARK_CELLS: List[Tuple[str, float, float, str]] = [
+    ("Seattle", 47.6062, -122.3321, "marine_pnw"),
+    ("San Francisco", 37.7749, -122.4194, "coastal_marine_layer"),
+    ("Denver", 39.7392, -104.9903, "high_plains_terrain"),
+    ("Phoenix", 33.4484, -112.0740, "desert_uhi"),
+    ("Miami", 25.7617, -80.1918, "tropical_convective"),
+    ("Oklahoma City", 35.4676, -97.5164, "southern_plains_severe"),
+    ("Chicago", 41.8781, -87.6298, "great_lakes_continental"),
+    ("Buffalo", 42.8864, -78.8784, "lake_effect"),
+    ("New York City", 40.7128, -74.0060, "urban_coastal"),
+    ("Boston", 42.3601, -71.0589, "new_england_coastal"),
+    ("Minneapolis", 44.9778, -93.2650, "upper_midwest_cold"),
+    ("Salt Lake City", 40.7608, -111.8910, "mountain_valley_inversion"),
+]
 
 
 async def _background_doppler_loop():
@@ -21,6 +39,11 @@ async def _background_doppler_loop():
     cycle = 0
     while True:
         try:
+            if settings.zus_accuracy_v3 and settings.mrms_dualpol_enabled:
+                try:
+                    await mrms_dualpol_service.refresh()
+                except Exception as e:
+                    print(f"⚠️ MRMS dual-pol ingestion loop warning: {e}")
             await doppler_service.refresh_dataset()
             if cycle % 3 == 0:
                 await doppler_service.backfill_offline_gaps(lookback_hours=24, max_batch=16)
@@ -38,31 +61,77 @@ async def _background_doppler_loop():
         await asyncio.sleep(120)
 
 
+async def _background_lightning_loop():
+    """
+    Refreshes NOAA GOES GLM L2 LCFA lightning flashes every 60 seconds when enabled.
+    """
+    await asyncio.sleep(2)
+    while True:
+        try:
+            if settings.zus_accuracy_v3 and settings.glm_enabled:
+                await lightning_service.refresh()
+        except asyncio.CancelledError:
+            break
+        except Exception as e:
+            print(f"⚠️ Lightning ingestion loop warning: {e}")
+        await asyncio.sleep(60)
+
+
 async def _background_verification_loop():
     """
     Continuously refreshes active "Follow-the-User" grid cells every 2 hours
     so panda captures forecast snapshots and grades models against live PWS/METAR stations 24/7.
     """
     await asyncio.sleep(5)
+    bench_offset = 0
+    benchmarks_seeded = False
     while True:
         try:
             if db_manager.pool:
                 async with db_manager.pool.acquire() as conn:
                     active_cells = await conn.fetch(
                         """
-                        SELECT city_name, latitude, longitude
+                        SELECT cell_id, city_name, latitude, longitude
                         FROM tracked_cells
                         WHERE last_requested_at >= NOW() - INTERVAL '24 hours'
+                          AND is_benchmark = FALSE
                         ORDER BY last_requested_at DESC
                         LIMIT 6;
                         """
                     )
+
+                cells_to_verify: List[Tuple[str, str, float, float]] = []
+                seen_cell_ids: Set[str] = set()
                 for c in active_cells:
+                    cid = str(c["cell_id"])
+                    if cid in seen_cell_ids:
+                        continue
+                    seen_cell_ids.add(cid)
+                    cells_to_verify.append(
+                        (cid, str(c["city_name"]), float(c["latitude"]), float(c["longitude"]))
+                    )
+
+                if settings.zus_accuracy_v3 and settings.benchmark_panel_enabled:
+                    if not benchmarks_seeded:
+                        seeded_rows = await db_manager.ensure_benchmark_cells(BENCHMARK_CELLS)
+                        if seeded_rows:
+                            benchmarks_seeded = True
+                    n_bench = len(BENCHMARK_CELLS)
+                    if n_bench > 0:
+                        for i in range(4):
+                            b_city, b_lat, b_lon, _ = BENCHMARK_CELLS[(bench_offset + i) % n_bench]
+                            b_cid = db_manager.make_cell_id(float(b_lat), float(b_lon))
+                            if b_cid not in seen_cell_ids:
+                                seen_cell_ids.add(b_cid)
+                                cells_to_verify.append((b_cid, b_city, float(b_lat), float(b_lon)))
+                        bench_offset = (bench_offset + 4) % n_bench
+
+                for _, city_name, lat_val, lon_val in cells_to_verify:
                     try:
                         await weather_service.get_forecast(
-                            latitude=float(c["latitude"]),
-                            longitude=float(c["longitude"]),
-                            city_name=str(c["city_name"]),
+                            latitude=lat_val,
+                            longitude=lon_val,
+                            city_name=city_name,
                             sync_verify=True,
                             bypass_cache=True,
                         )
@@ -103,10 +172,12 @@ async def lifespan(app: FastAPI):
     http_pool.get_client()
     await db_manager.connect()
     doppler_task = asyncio.create_task(_background_doppler_loop())
+    lightning_task = asyncio.create_task(_background_lightning_loop())
     bg_task = asyncio.create_task(_background_verification_loop())
     widget_warm_task = asyncio.create_task(_background_widget_warm_loop())
     yield
     doppler_task.cancel()
+    lightning_task.cancel()
     bg_task.cancel()
     widget_warm_task.cancel()
     await http_pool.close()
