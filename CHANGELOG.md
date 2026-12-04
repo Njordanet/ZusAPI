@@ -2,6 +2,11 @@
 
 All notable changes to this service will be documented in this file.
 
+## [v1.12.1] - 2026-12-04
+
+### Plain-English Precipitation Summaries (`app/services/weather_provider.py`)
+- Updated minute-by-minute precipitation summaries to use concise, plain-English phrasing without technical radar codes or hardcoded metric units.
+
 ## [v1.12.0] - 2026-12-02
 
 ### Dual-Pol Precipitation Phase, Satellite Lightning & Physics-Calibrated Forecasting

@@ -1185,13 +1185,12 @@ class WeatherProviderService:
         if max_precip < 0.08:
             if doppler and doppler.nearestEchoKm is not None and doppler.nearestEchoKm <= 35.0:
                 summary_text = (
-                    f"Dry overhead — nearest radar echo ({doppler.maxDbzNearby:.0f} dBZ{trend_tag}) "
-                    f"is {doppler.nearestEchoKm:.0f} km {doppler.nearestEchoCompass}, tracking {doppler.stormMotionCompass}."
+                    f"Dry overhead — nearby precipitation{trend_tag}, "
+                    f"tracking {doppler.stormMotionCompass}."
                 )
             else:
                 summary_text = "Clear skies for the next 60 minutes — no precipitation echoes on Doppler radar."
         elif fused_61[0] >= wet_threshold:
-            dbz_tag = f" ({doppler.currentDbz:.0f} dBZ{trend_tag})" if (doppler and doppler.currentDbz >= 12) else ""
             stop_min = None
             for m_i in range(1, 61):
                 window = fused_61[m_i : min(61, m_i + 3)]
@@ -1209,17 +1208,11 @@ class WeatherProviderService:
                     "Heavy rain" if fused_61[0] >= 4.0 else ("Moderate rain" if fused_61[0] >= 1.5 else "Light rain")
                 )
             if stop_min is not None:
-                summary_text = (
-                    f"{intensity_word}{dbz_tag} ({fused_61[0]:.1f} mm/hr) — stopping in {stop_min} min."
-                )
+                summary_text = f"{intensity_word} stopping in {stop_min} min."
             elif peak_min >= 5 and max_precip >= fused_61[0] * 1.35:
-                summary_text = (
-                    f"{intensity_word}{dbz_tag} ({fused_61[0]:.1f} mm/hr) — peaking in {peak_min} min ({max_precip:.1f} mm/hr)."
-                )
+                summary_text = f"{intensity_word} peaking in {peak_min} min."
             else:
-                summary_text = (
-                    f"{intensity_word}{dbz_tag} ({fused_61[0]:.1f} mm/hr) continuing for the next hour."
-                )
+                summary_text = f"{intensity_word} continuing for the next hour."
         else:
             start_min = next((m_i for m_i in range(1, 61) if fused_61[m_i] >= wet_threshold), None)
             if start_min is not None:
@@ -1243,15 +1236,9 @@ class WeatherProviderService:
                     )
                 if stop_after_start is not None:
                     duration_m = stop_after_start - start_min
-                    summary_text = (
-                        f"{intensity_word} starting in {start_min} min, lasting ~{duration_m} min "
-                        f"(peak {max_precip:.1f} mm/hr{trend_tag})."
-                    )
+                    summary_text = f"{intensity_word} starting in {start_min} min, lasting ~{duration_m} min."
                 else:
-                    summary_text = (
-                        f"{intensity_word} starting in {start_min} min "
-                        f"(peaking at {max_precip:.1f} mm/hr in {peak_min} min{trend_tag})."
-                    )
+                    summary_text = f"{intensity_word} starting in {start_min} min."
             else:
                 if eff_pt == "snow":
                     summary_text = "Light snow or flurries in the vicinity over the next hour."
