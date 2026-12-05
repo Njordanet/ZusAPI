@@ -87,6 +87,9 @@ async def _background_verification_loop():
     benchmarks_seeded = False
     while True:
         try:
+            if weather_service.is_open_meteo_cooling_down():
+                await asyncio.sleep(settings.verification_interval_seconds)
+                continue
             if db_manager.pool:
                 async with db_manager.pool.acquire() as conn:
                     active_cells = await conn.fetch(
@@ -150,20 +153,21 @@ async def _background_verification_loop():
 
 async def _background_widget_warm_loop():
     """
-    Proactively warms active widget cells every 6 minutes so WidgetKit timelines
-    receive instant cache hits without waiting for upstream fetches.
+    Proactively warms active widget cells every 15 minutes so WidgetKit timelines
+    receive instant cache hits without exhausting upstream Open-Meteo quotas.
     """
     await asyncio.sleep(15)
     while True:
         try:
-            from app.api.v1.endpoints.notifications import warm_active_widget_caches
-            await warm_active_widget_caches()
+            if not weather_service.is_open_meteo_cooling_down():
+                from app.api.v1.endpoints.notifications import warm_active_widget_caches
+                await warm_active_widget_caches()
         except asyncio.CancelledError:
             break
         except Exception as e:
             print(f"⚠️ Background widget warm loop warning: {e}")
 
-        await asyncio.sleep(360)
+        await asyncio.sleep(900)
 
 
 @asynccontextmanager

@@ -37,21 +37,31 @@ async def get_lightning(
         wmo_code = int(w_resp.current.observedWeatherCode or 0)
         cape = float(w_resp.current.capeJkg or 0.0)
         lifted_idx = float(w_resp.current.liftedIndex if w_resp.current.liftedIndex is not None else 2.0)
-    else:
+    elif not weather_service.is_open_meteo_cooling_down():
         try:
             client = http_pool.get_client()
+            forecast_url = (
+                "https://customer-api.open-meteo.com/v1/forecast"
+                if settings.open_meteo_api_key
+                else settings.open_meteo_forecast_url
+            )
+            params = {
+                "latitude": lat,
+                "longitude": lon,
+                "current": "weather_code",
+                "hourly": "cape,lifted_index",
+                "forecast_days": 1,
+            }
+            if settings.open_meteo_api_key:
+                params["apikey"] = settings.open_meteo_api_key
             resp = await client.get(
-                settings.open_meteo_forecast_url,
-                params={
-                    "latitude": lat,
-                    "longitude": lon,
-                    "current": "weather_code",
-                    "hourly": "cape,lifted_index",
-                    "forecast_days": 1,
-                },
+                forecast_url,
+                params=params,
                 timeout=5.0,
             )
-            if resp.status_code == 200:
+            if resp.status_code == 429:
+                weather_service._record_open_meteo_429(resp.headers.get("Retry-After"))
+            elif resp.status_code == 200:
                 data = resp.json()
                 wmo_code = int(data.get("current", {}).get("weather_code") or 0)
                 hourly_blk = data.get("hourly", {})

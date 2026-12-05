@@ -257,6 +257,9 @@ def _get_or_start_widget_refresh(
 
 
 async def warm_active_widget_caches() -> Dict[str, int]:
+    if weather_service.is_open_meteo_cooling_down():
+        return {"refreshed": 0, "skipped": len(_ACTIVE_WIDGET_CELLS)}
+
     now_ms = time.time() * 1000.0
     expired_keys = [
         k for k, cell in _ACTIVE_WIDGET_CELLS.items()
@@ -280,7 +283,7 @@ async def warm_active_widget_caches() -> Dict[str, int]:
                 skipped_count += 1
                 continue
             ts_ms = float(cached.get("timestampMs") or cached.get("syncedAtMs") or 0.0)
-            if now_ms - ts_ms < 7 * 60 * 1000.0:
+            if now_ms - ts_ms < 25 * 60 * 1000.0:
                 skipped_count += 1
                 continue
 

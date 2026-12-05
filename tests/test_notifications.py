@@ -1275,7 +1275,7 @@ async def test_warm_active_widget_caches_refreshes_stale_and_skips_fresh():
             "longitude": -83.77,
             "unitSymbol": "F",
             "locationName": "Ann Arbor",
-            "timestampMs": now_ms - (10 * 60 * 1000.0),
+            "timestampMs": now_ms - (30 * 60 * 1000.0),
             "currentTemp": 40,
         },
         client_ip="10.0.0.1",

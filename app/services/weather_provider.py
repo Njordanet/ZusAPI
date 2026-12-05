@@ -615,20 +615,7 @@ _CARDINAL_DEGREES = {
 }
 
 
-def _nws_short_forecast_to_wmo(short_forecast: Optional[str]) -> int:
-    sf = str(short_forecast or "").lower()
-    if "thunder" in sf:
-        return 95
-    if "heavy rain" in sf:
-        return 65
-    if any(tok in sf for tok in ("freezing", "sleet", "ice")):
-        return 66
-    if any(tok in sf for tok in ("snow", "flurr", "blizzard")):
-        return 71
-    if any(tok in sf for tok in ("rain", "shower")):
-        return 61
-    if "drizzle" in sf:
-        return 51
+def _nws_sky_wmo(sf: str) -> int:
     if any(tok in sf for tok in ("fog", "mist")):
         return 45
     if ("overcast" in sf or "cloudy" in sf) and "partly" not in sf:
@@ -636,6 +623,128 @@ def _nws_short_forecast_to_wmo(short_forecast: Optional[str]) -> int:
     if any(tok in sf for tok in ("partly", "mostly sunny", "mostly clear")):
         return 2
     return 0
+
+
+def _nws_short_forecast_to_wmo(
+    short_forecast: Optional[str],
+    pop_pct: Optional[int] = None,
+) -> int:
+    sf = str(short_forecast or "").lower()
+    is_slight_or_isolated = any(tok in sf for tok in ("slight chance", "isolated"))
+    is_chance = "chance" in sf or "scattered" in sf
+
+    if "thunder" in sf:
+        if (is_slight_or_isolated or is_chance) and pop_pct is not None and pop_pct < 35:
+            return _nws_sky_wmo(sf) or 2
+        return 95
+    if "heavy rain" in sf:
+        if is_slight_or_isolated and pop_pct is not None and pop_pct < 30:
+            return _nws_sky_wmo(sf) or 2
+        return 65
+    if any(tok in sf for tok in ("freezing", "sleet", "ice")):
+        if is_slight_or_isolated and pop_pct is not None and pop_pct < 30:
+            return _nws_sky_wmo(sf) or 2
+        return 66
+    if any(tok in sf for tok in ("snow", "flurr", "blizzard")):
+        if is_slight_or_isolated and pop_pct is not None and pop_pct < 30:
+            return _nws_sky_wmo(sf) or 2
+        return 71
+    if any(tok in sf for tok in ("rain", "shower")):
+        if (
+            (is_slight_or_isolated and (pop_pct is None or pop_pct < 35))
+            or (is_chance and pop_pct is not None and pop_pct < 35)
+            or (pop_pct is not None and pop_pct < 25)
+        ):
+            return _nws_sky_wmo(sf) or 2
+        return 61
+    if "drizzle" in sf:
+        if (
+            (is_slight_or_isolated and (pop_pct is None or pop_pct < 35))
+            or (is_chance and pop_pct is not None and pop_pct < 35)
+            or (pop_pct is not None and pop_pct < 25)
+        ):
+            return _nws_sky_wmo(sf) or 2
+        return 51
+    return _nws_sky_wmo(sf)
+
+
+def _estimate_solar_uv(
+    lat: float,
+    lon: float,
+    dt_utc: datetime,
+    cloud_cover_pct: float,
+) -> float:
+    utc_dt = dt_utc.astimezone(timezone.utc) if dt_utc.tzinfo else dt_utc.replace(tzinfo=timezone.utc)
+    doy = utc_dt.timetuple().tm_yday
+    frac_hour = utc_dt.hour + utc_dt.minute / 60.0 + utc_dt.second / 3600.0
+    gamma = 2.0 * math.pi * (doy - 1 + (frac_hour - 12.0) / 24.0) / 365.0
+    decl = (
+        0.006918
+        - 0.399912 * math.cos(gamma)
+        + 0.070257 * math.sin(gamma)
+        - 0.006758 * math.cos(2.0 * gamma)
+        + 0.000907 * math.sin(2.0 * gamma)
+        - 0.002697 * math.cos(3.0 * gamma)
+        + 0.00148 * math.sin(3.0 * gamma)
+    )
+    eqtime_min = 229.18 * (
+        0.000075
+        + 0.001868 * math.cos(gamma)
+        - 0.032077 * math.sin(gamma)
+        - 0.014615 * math.cos(2.0 * gamma)
+        - 0.040849 * math.sin(2.0 * gamma)
+    )
+    solar_time_min = (frac_hour * 60.0 + eqtime_min + 4.0 * lon) % 1440.0
+    hour_angle_rad = math.radians(solar_time_min / 4.0 - 180.0)
+    lat_rad = math.radians(max(-89.9, min(89.9, lat)))
+    sin_el = (
+        math.sin(lat_rad) * math.sin(decl)
+        + math.cos(lat_rad) * math.cos(decl) * math.cos(hour_angle_rad)
+    )
+    if sin_el <= 0.0:
+        return 0.0
+    clear_uv = 12.0 * (sin_el ** 1.25)
+    cc = max(0.0, min(100.0, float(cloud_cover_pct)))
+    atten = max(0.2, 1.0 - 0.65 * ((cc / 100.0) ** 1.5))
+    return round(min(13.0, clear_uv * atten), 1)
+
+
+def _reconcile_dry_radar_wmo(
+    wmo_code: int,
+    doppler_telemetry: Optional[RadarLocalTelemetry],
+    station_composite: Optional[Dict[str, Any]],
+    precip_intensity_mmhr: float,
+    cloud_cover: Optional[float],
+    is_nws_fallback: bool = False,
+) -> Tuple[int, WeatherCondition]:
+    has_active_wet_station = bool(
+        station_composite and station_composite.get("wx_condition") is not None
+    )
+    minute_rates = (
+        (doppler_telemetry.minuteRates60m or doppler_telemetry.minuteByMinuteRates)
+        if doppler_telemetry
+        else []
+    )
+    radar_dry = bool(
+        doppler_telemetry
+        and doppler_telemetry.inConusGrid
+        and float(doppler_telemetry.currentDbz or 0.0) < 15.0
+        and float(doppler_telemetry.precipRateMmHr or 0.0) < 0.08
+        and float(precip_intensity_mmhr or 0.0) < 0.08
+        and (not minute_rates or float(minute_rates[0] or 0.0) < 0.08)
+    )
+    if wmo_code >= 51 and not has_active_wet_station and radar_dry:
+        cc = float(cloud_cover) if cloud_cover is not None else 25.0
+        if is_nws_fallback and abs(cc - 90.0) < 0.5:
+            dry_wmo = 2
+        elif cc >= 85.0:
+            dry_wmo = 3
+        elif cc >= 35.0:
+            dry_wmo = 2
+        else:
+            dry_wmo = 0
+        return dry_wmo, WeatherCondition.from_wmo_code(dry_wmo)
+    return wmo_code, WeatherCondition.from_wmo_code(wmo_code)
 
 
 def _parse_nws_wind_kmh(wind_str: Optional[str]) -> Tuple[float, float]:
@@ -677,6 +786,28 @@ class WeatherProviderService:
         self._max_nwp_cache_entries: int = 512
         self._aqi_cache: OrderedDict[str, Dict[str, Any]] = OrderedDict()
         self._bg_tasks: Set[asyncio.Task] = set()
+        self._open_meteo_cooldown_until: Optional[datetime] = None
+        self._open_meteo_429_streak: int = 0
+
+    def is_open_meteo_cooling_down(self) -> bool:
+        if self._open_meteo_cooldown_until is None:
+            return False
+        now = datetime.now(timezone.utc)
+        if now >= self._open_meteo_cooldown_until:
+            self._open_meteo_cooldown_until = None
+            return False
+        return True
+
+    def _record_open_meteo_429(self, retry_after_header: Optional[str] = None) -> None:
+        self._open_meteo_429_streak += 1
+        cooldown_sec = min(900, 300 * (2 ** min(self._open_meteo_429_streak - 1, 2)))
+        if retry_after_header:
+            try:
+                parsed = int(float(str(retry_after_header).strip()))
+                cooldown_sec = max(cooldown_sec, min(900, parsed))
+            except (TypeError, ValueError):
+                pass
+        self._open_meteo_cooldown_until = datetime.now(timezone.utc) + timedelta(seconds=cooldown_sec)
 
     def _cache_key(self, lat: float, lon: float) -> str:
         return f"{lat:.2f}:{lon:.2f}"
@@ -716,7 +847,7 @@ class WeatherProviderService:
         grid_lat = round(round(lat / step) * step, 4)
         grid_lon = round(round(lon / step) * step, 4)
         nwp_key = f"{grid_lat:.4f}:{grid_lon:.4f}"
-        nwp_ttl = int(settings.cache_ttl_seconds * 1.5) if settings.cache_ttl_seconds > 0 else 0
+        nwp_ttl = int(settings.nwp_base_ttl_seconds) if settings.cache_ttl_seconds > 0 else 0
         now = datetime.now(timezone.utc)
 
         if nwp_ttl > 0 and nwp_key in self._nwp_base_cache:
@@ -773,7 +904,7 @@ class WeatherProviderService:
             return await self._fetch_air_quality_and_tz(client, lat, lon)
 
         aqi_key = f"{round(round(lat / 0.05) * 0.05, 4):.4f}:{round(round(lon / 0.05) * 0.05, 4):.4f}"
-        ttl = min(600, max(0, int(settings.cache_ttl_seconds)))
+        ttl = max(0, int(settings.aqi_cache_ttl_seconds)) if settings.cache_ttl_seconds > 0 else 0
         now = datetime.now(timezone.utc)
         if ttl > 0 and aqi_key in self._aqi_cache:
             entry = self._aqi_cache[aqi_key]
@@ -796,6 +927,9 @@ class WeatherProviderService:
         lon: float,
         include_past_24h: bool = False,
     ) -> Dict[str, Any]:
+        if self.is_open_meteo_cooling_down():
+            raise RuntimeError("Open-Meteo rate-limit cooldown active")
+
         in_conus = db_manager.is_conus_region(lat, lon)
         if settings.zus_accuracy_v2:
             models_csv = (
@@ -848,11 +982,26 @@ class WeatherProviderService:
         ensemble_params["past_hours"] = past_h
         single_params["past_hours"] = past_h
 
-        resp_ensemble, resp_single = await asyncio.gather(
-            client.get(settings.open_meteo_forecast_url, params=ensemble_params),
-            client.get(settings.open_meteo_forecast_url, params=single_params),
+        forecast_url = (
+            "https://customer-api.open-meteo.com/v1/forecast"
+            if settings.open_meteo_api_key
+            else settings.open_meteo_forecast_url
         )
+        if settings.open_meteo_api_key:
+            ensemble_params["apikey"] = settings.open_meteo_api_key
+            single_params["apikey"] = settings.open_meteo_api_key
+
+        resp_ensemble, resp_single = await asyncio.gather(
+            client.get(forecast_url, params=ensemble_params),
+            client.get(forecast_url, params=single_params),
+        )
+        if resp_ensemble.status_code == 429:
+            self._record_open_meteo_429(resp_ensemble.headers.get("Retry-After"))
+        elif resp_single.status_code == 429:
+            self._record_open_meteo_429(resp_single.headers.get("Retry-After"))
         resp_ensemble.raise_for_status()
+        self._open_meteo_429_streak = 0
+        self._open_meteo_cooldown_until = None
         raw_data = resp_ensemble.json()
 
         if resp_single.status_code == 200:
@@ -886,6 +1035,8 @@ class WeatherProviderService:
     ]:
         default_offset = int(round(lon / 15.0)) * 3600
         default_ozone = calc_dobson_units(lat, None)
+        if self.is_open_meteo_cooling_down():
+            return None, None, default_ozone, "UTC", default_offset, None, None, None
         try:
             params = {
                 "latitude": lat,
@@ -896,8 +1047,17 @@ class WeatherProviderService:
                 ),
                 "timezone": "auto",
             }
-            resp = await client.get(settings.open_meteo_air_quality_url, params=params, timeout=5.0)
-            if resp.status_code == 200:
+            aqi_url = (
+                "https://customer-air-quality-api.open-meteo.com/v1/air-quality"
+                if settings.open_meteo_api_key
+                else settings.open_meteo_air_quality_url
+            )
+            if settings.open_meteo_api_key:
+                params["apikey"] = settings.open_meteo_api_key
+            resp = await client.get(aqi_url, params=params, timeout=5.0)
+            if resp.status_code == 429:
+                self._record_open_meteo_429(resp.headers.get("Retry-After"))
+            elif resp.status_code == 200:
                 body = resp.json()
                 curr = body.get("current", {})
                 aqi = curr.get("us_aqi")
@@ -1424,6 +1584,21 @@ class WeatherProviderService:
                 float(station_composite.get("precip_mmhr") or 0.0) if station_composite else 0.0,
             )
         )
+        prev_observed_wmo = observed_wmo
+        is_nws_fb = current_model.dominantModel == "Regional Consensus"
+        observed_wmo, observed_cond = _reconcile_dry_radar_wmo(
+            wmo_code=observed_wmo,
+            doppler_telemetry=doppler_telemetry,
+            station_composite=station_composite,
+            precip_intensity_mmhr=curr_precip_mmhr,
+            cloud_cover=(h0.cloudCover if (h0 and h0.cloudCover is not None) else current_model.cloudCover),
+            is_nws_fallback=is_nws_fb,
+        )
+        if observed_wmo != prev_observed_wmo and is_nws_fb:
+            reconciled_cc = 88 if observed_wmo == 3 else (45 if observed_wmo == 2 else 10)
+            current_model.cloudCover = reconciled_cc
+            if h0 is not None:
+                h0.cloudCover = reconciled_cc
         curr_wb = calc_wet_bulb_c(final_temp, float(curr_hum))
         curr_pt = classify_precip_type(
             temp_c=final_temp,
@@ -1595,6 +1770,16 @@ class WeatherProviderService:
             headers=nws_headers,
             timeout=6.0,
         )
+        if pts_resp.status_code == 404:
+            for d_lat, d_lon in ((0.03, 0.0), (-0.03, 0.0), (0.0, 0.03), (0.0, -0.03)):
+                probe_resp = await client.get(
+                    f"{settings.nws_base_url}/points/{latitude + d_lat:.4f},{longitude + d_lon:.4f}",
+                    headers=nws_headers,
+                    timeout=5.0,
+                )
+                if probe_resp.status_code == 200:
+                    pts_resp = probe_resp
+                    break
         pts_resp.raise_for_status()
         pts_props = pts_resp.json().get("properties", {})
         hourly_url = pts_props.get("forecastHourly")
@@ -1677,20 +1862,29 @@ class WeatherProviderService:
                 if (raw_t is not None and t_unit == "F")
                 else round(float(raw_t if raw_t is not None else 15.0), 1)
             )
-            pop_val = int((p.get("probabilityOfPrecipitation") or {}).get("value") or 0)
+            pop_raw = (p.get("probabilityOfPrecipitation") or {}).get("value")
+            pop_val = int(pop_raw) if pop_raw is not None else 0
             dew_raw = (p.get("dewpoint") or {}).get("value")
             dew_c = round(float(dew_raw), 1) if dew_raw is not None else round(temp_c - 4.0, 1)
             rh_raw = (p.get("relativeHumidity") or {}).get("value")
             rh_pct = int(round(float(rh_raw))) if rh_raw is not None else calc_relative_humidity(temp_c, dew_c)
             wind_kmh, gust_kmh = _parse_nws_wind_kmh(p.get("windSpeed"))
             wdir_deg = _CARDINAL_DEGREES.get(str(p.get("windDirection") or "").upper(), 180)
-            wmo_code = _nws_short_forecast_to_wmo(p.get("shortForecast"))
-            if wmo_code >= 51 and pop_val < 20:
-                pop_val = 30
+            wmo_code = _nws_short_forecast_to_wmo(
+                p.get("shortForecast"),
+                pop_pct=int(pop_raw) if pop_raw is not None else None,
+            )
+            if pop_raw is None and wmo_code >= 51:
+                pop_val = 50
             is_day_flag = bool(p.get("isDaytime")) if p.get("isDaytime") is not None else (6 <= (p_utc + timedelta(seconds=eff_offset)).hour < 20)
             cloud_cov = 90 if wmo_code >= 51 else (95 if wmo_code in (45, 48) else (88 if wmo_code == 3 else (45 if wmo_code == 2 else 10)))
             feels_c = _calc_feels_like_c(temp_c, float(rh_pct), wind_kmh)
-            est_pr_mm = round(max(0.0, (pop_val / 100.0) * (1.2 if wmo_code >= 61 else 0.3)), 2) if wmo_code >= 51 else 0.0
+            est_pr_mm = (
+                round(max(0.0, ((pop_val - 20) / 100.0) * (0.9 if wmo_code >= 61 else 0.25)), 2)
+                if (wmo_code >= 51 and pop_val >= 35)
+                else 0.0
+            )
+            est_uv = _estimate_solar_uv(latitude, longitude, p_utc, float(cloud_cov)) if is_day_flag else 0.0
             h_wb = calc_wet_bulb_c(temp_c, float(rh_pct))
             h_pt = classify_precip_type(temp_c=temp_c, rh_pct=float(rh_pct), wet_bulb_c=h_wb, wmo_code=wmo_code)
             h_snow_cm = round((est_pr_mm / 10.0) * calc_snow_liquid_ratio(temp_c, h_pt), 2) if (h_pt in ("snow", "sleet") and est_pr_mm > 0.0) else 0.0
@@ -1712,7 +1906,7 @@ class WeatherProviderService:
                     windGusts=gust_kmh,
                     windDirection=wdir_deg,
                     humidity=max(5, min(100, rh_pct)),
-                    uvIndex=2.0 if is_day_flag else 0.0,
+                    uvIndex=est_uv,
                     dewPoint=dew_c,
                     cloudCover=cloud_cov,
                     visibilityKm=16.0,
@@ -1862,6 +2056,20 @@ class WeatherProviderService:
             astro_sr, astro_ss = calc_local_sunrise_sunset_iso(
                 latitude, longitude, local_day_dt, eff_offset
             )
+            noon_utc = (
+                datetime(local_day_dt.year, local_day_dt.month, local_day_dt.day, 12, 0, 0)
+                - tz_delta
+            ).replace(tzinfo=timezone.utc)
+            daily_uv_max = (
+                round(max([float(h.uvIndex or 0.0) for h in day_slice] + [0.0]), 1)
+                if day_slice
+                else _estimate_solar_uv(
+                    latitude,
+                    longitude,
+                    noon_utc,
+                    85.0 if day_code == 3 else (45.0 if day_code == 2 else 15.0),
+                )
+            )
             daily_models.append(
                 DailyForecastModel(
                     date=day_date_utc,
@@ -1871,7 +2079,7 @@ class WeatherProviderService:
                     maxTemperature=max(d_min, d_max),
                     precipitationChance=max(0, min(100, d_pop)),
                     precipSumMm=d_psum,
-                    uvIndexMax=5.0,
+                    uvIndexMax=daily_uv_max,
                     windSpeedMax=d_wmax,
                     windDirectionDominant=d_wdir,
                     sunrise=astro_sr,
@@ -2026,6 +2234,54 @@ class WeatherProviderService:
                 ),
                 2,
             )
+        curr_wmo = int(
+            cur.observedWeatherCode
+            if cur.observedWeatherCode is not None
+            else (h0.wmoCode if h0 else 0)
+        )
+        eff_precip = float(cur_updates.get("precipIntensityMmHr", cur.precipIntensityMmHr or 0.0))
+        has_wet_st = bool(st_comp and st_comp.get("wx_condition") is not None)
+        if (
+            not has_wet_st
+            and fresh_doppler
+            and fresh_doppler.inConusGrid
+            and float(fresh_doppler.currentDbz or 0.0) >= 24.0
+            and float(fresh_doppler.precipRateMmHr or 0.0) >= 0.15
+        ):
+            if cur.temperature <= 0.5:
+                wet_wmo = 71
+            elif float(fresh_doppler.currentDbz or 0.0) >= 35.0:
+                wet_wmo = 65
+            elif float(fresh_doppler.currentDbz or 0.0) >= 20.0:
+                wet_wmo = 61
+            else:
+                wet_wmo = 51
+            if wet_wmo != curr_wmo:
+                wet_cond = WeatherCondition.from_wmo_code(wet_wmo)
+                cur_updates["observedWeatherCode"] = wet_wmo
+                cur_updates["condition"] = wet_cond
+                if hourly_list:
+                    hourly_list = [
+                        hourly_list[0].model_copy(update={"wmoCode": wet_wmo, "condition": wet_cond}),
+                        *hourly_list[1:],
+                    ]
+        else:
+            rec_wmo, rec_cond = _reconcile_dry_radar_wmo(
+                wmo_code=curr_wmo,
+                doppler_telemetry=fresh_doppler,
+                station_composite=st_comp,
+                precip_intensity_mmhr=eff_precip,
+                cloud_cover=cur.cloudCover,
+                is_nws_fallback=(cur.dominantModel == "Regional Consensus"),
+            )
+            if rec_wmo != curr_wmo:
+                cur_updates["observedWeatherCode"] = rec_wmo
+                cur_updates["condition"] = rec_cond
+                if hourly_list:
+                    hourly_list = [
+                        hourly_list[0].model_copy(update={"wmoCode": rec_wmo, "condition": rec_cond}),
+                        *hourly_list[1:],
+                    ]
         updated_cur = cur.model_copy(update=cur_updates) if cur_updates else cur
         resp_updates: Dict[str, Any] = {
             "current": updated_cur,
@@ -3084,9 +3340,9 @@ class WeatherProviderService:
                     )
 
                 if top_wet_code >= 51 and (
-                    (wet_w >= 0.32 and (final_h_precip >= 20 or final_h_pr_mm >= 0.08))
-                    or final_h_precip >= 40
-                    or final_h_pr_mm >= 0.12
+                    (wet_w >= 0.40 and (final_h_precip >= 35 or final_h_pr_mm >= 0.25))
+                    or final_h_precip >= 45
+                    or final_h_pr_mm >= 0.35
                 ):
                     top_code = top_wet_code
                 elif top_code < 45:
@@ -3428,11 +3684,6 @@ class WeatherProviderService:
                 if (hourly_models and hourly_models[0].cloudCover is not None)
                 else (95 if observed_wmo >= 3 else 25)
             )
-            if observed_wmo >= 51:
-                cloud_cover_pct = max(cloud_cover_pct, 88)
-            elif observed_wmo == 3:
-                cloud_cover_pct = max(cloud_cover_pct, 85)
-
             curr_precip_mmhr = float(
                 max(
                     nowcast_obj.points[0].precipIntensityMmHr if nowcast_obj.points else 0.0,
@@ -3440,6 +3691,18 @@ class WeatherProviderService:
                     float(station_composite.get("precip_mmhr") or 0.0) if (station_in_range and station_composite) else 0.0,
                 )
             )
+            observed_wmo, current_condition = _reconcile_dry_radar_wmo(
+                wmo_code=observed_wmo,
+                doppler_telemetry=doppler_telemetry,
+                station_composite=(station_composite if station_in_range else None),
+                precip_intensity_mmhr=curr_precip_mmhr,
+                cloud_cover=cloud_cover_pct,
+                is_nws_fallback=False,
+            )
+            if observed_wmo >= 51:
+                cloud_cover_pct = max(cloud_cover_pct, 88)
+            elif observed_wmo == 3:
+                cloud_cover_pct = max(cloud_cover_pct, 85)
 
             curr_cape = float(
                 hourly_models[0].capeJkg

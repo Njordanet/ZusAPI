@@ -27,6 +27,7 @@ class Settings(BaseSettings):
     open_meteo_forecast_url: str = "https://api.open-meteo.com/v1/forecast"
     open_meteo_air_quality_url: str = "https://air-quality-api.open-meteo.com/v1/air-quality"
     open_meteo_geocoding_url: str = "https://geocoding-api.open-meteo.com/v1/search"
+    open_meteo_api_key: str = ""
     
     # NWS (National Weather Service) & NOAA Aviation Weather Center (METAR + CWOP)
     nws_base_url: str = "https://api.weather.gov"
@@ -57,6 +58,8 @@ class Settings(BaseSettings):
     
     # Cache & Verification Loop Settings
     cache_ttl_seconds: int = 600  # 10 minutes for neighborhood/city cache sharing
+    nwp_base_ttl_seconds: int = 1800  # 30 minutes for upstream multi-model NWP base payload
+    aqi_cache_ttl_seconds: int = 1800  # 30 minutes for AQI/timezone cache
     verification_interval_seconds: int = 7200  # 2 hours background verification pass
     standard_lapse_rate_c_per_km: float = 6.5  # Standard adiabatic lapse rate (-6.5°C / 1000m)
     zus_accuracy_v2: bool = True  # Runtime kill-switch for accuracy v2 algorithms
@@ -64,7 +67,7 @@ class Settings(BaseSettings):
     glm_enabled: bool = True
     mrms_dualpol_enabled: bool = True
     benchmark_panel_enabled: bool = True
-    nwp_cache_grid_deg: float = 0.04
+    nwp_cache_grid_deg: float = 0.08
     station_max_age_minutes: int = 65  # Reject stale surface station observations older than 65m
     
     class Config:

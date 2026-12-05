@@ -2,6 +2,17 @@
 
 All notable changes to this service will be documented in this file.
 
+## [v1.12.2] - 2026-12-05
+
+### Dry-Radar Condition Reconciliation, Solar UV & Upstream Resilience
+- **Live Radar Condition Alignment**:
+  - Reconciled current weather conditions against dry live radar across fresh, cached, and fallback responses so dry skies without nearby station precipitation are never labeled as active rain.
+  - Tightened hourly wet-icon thresholds so low-probability passing shower chances display sky conditions instead of rain icons.
+- **Fallback Forecast Accuracy & Coastal Recovery**:
+  - Improved tentative shower wording parsing, eliminated artificial low-chance precipitation inflation, replaced hardcoded daytime UV values with solar-elevation cloud-attenuated UV estimates, and added nearby land-offset recovery for coastal/water coordinates.
+- **Upstream Efficiency & Rate-Limit Protection**:
+  - Added shared rate-limit cooldown protection, widened forecast and air-quality cache windows, and reduced background cache-warming frequency to lower upstream request volume.
+
 ## [v1.12.1] - 2026-12-04
 
 ### Plain-English Precipitation Summaries (`app/services/weather_provider.py`)
