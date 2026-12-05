@@ -122,8 +122,8 @@ class _AbiCloudGrid:
         valid = patch[patch <= 3]
         if valid.size == 0:
             return None
-        # ACM classes: 0=Clear (0%), 1=Probably Clear (20%), 2=Probably Cloudy (65%), 3=Cloudy (100%)
-        lut = np.array([0.0, 20.0, 65.0, 100.0], dtype=np.float32)
+        # ACM classes: 0=Clear (0%), 1=Probably Clear / sub-pixel cumulus (35%), 2=Probably Cloudy (65%), 3=Cloudy (100%)
+        lut = np.array([0.0, 35.0, 65.0, 100.0], dtype=np.float32)
         return float(np.mean(lut[valid]))
 
     def sample(self, lat_deg: float, lon_deg: float) -> Optional[Dict[str, Any]]:
@@ -131,16 +131,16 @@ class _AbiCloudGrid:
         if ij is None:
             return None
         iy, ix = ij
+        zenith_pct = self._patch_cloud_pct(iy, ix, radius_px=1)  # 3x3 (~6x6 km overhead)
         dome_pct = self._patch_cloud_pct(iy, ix, radius_px=2)  # 5x5 (~10x10 km sky dome)
         horizon_pct = self._patch_cloud_pct(iy, ix, radius_px=4)  # 9x9 (~18x18 km horizon)
-        if dome_pct is None and horizon_pct is None:
+        vals = [v for v in (zenith_pct, dome_pct, horizon_pct) if v is not None]
+        if not vals:
             return None
-        if dome_pct is None:
-            combined = horizon_pct
-        elif horizon_pct is None:
-            combined = dome_pct
+        if zenith_pct is not None and dome_pct is not None and horizon_pct is not None:
+            combined = max(zenith_pct, dome_pct, 0.45 * zenith_pct + 0.35 * dome_pct + 0.20 * horizon_pct)
         else:
-            combined = max(dome_pct, 0.55 * dome_pct + 0.45 * horizon_pct)
+            combined = max(vals)
         return {
             "cloud_cover_pct": int(max(0, min(100, round(combined)))),
             "dome_pct": round(dome_pct, 1) if dome_pct is not None else None,

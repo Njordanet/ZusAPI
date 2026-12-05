@@ -749,9 +749,9 @@ def _reconcile_dry_radar_wmo(
 
 
 def _dry_wmo_from_cloud_cover(cloud_pct: int) -> int:
-    if cloud_pct >= 82:
+    if cloud_pct >= 80:
         return 3
-    if cloud_pct >= 25:
+    if cloud_pct >= 18:
         return 2
     return 0
 
@@ -767,10 +767,8 @@ def _assimilate_observed_cloud_cover(
     st_dist = station_composite.get("sky_cover_dist_km") if station_composite else None
 
     if sat_cloud is not None:
-        if st_cloud is not None and st_dist is not None and float(st_dist) <= 25.0:
-            obs_cc = int(round(0.60 * float(sat_cloud) + 0.40 * float(st_cloud)))
-        elif st_cloud is not None:
-            obs_cc = int(round(0.80 * float(sat_cloud) + 0.20 * float(st_cloud)))
+        if st_cloud is not None and st_dist is not None and float(st_dist) <= 20.0:
+            obs_cc = int(round(0.70 * float(sat_cloud) + 0.30 * float(st_cloud)))
         else:
             obs_cc = int(sat_cloud)
         final_cc = obs_cc if is_nws_fallback else int(round(0.85 * obs_cc + 0.15 * nwp_cc))

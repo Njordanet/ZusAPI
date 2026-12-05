@@ -46,11 +46,11 @@ def _make_synthetic_goes_grid(
 
     acm = np.full((ny, nx), acm_value, dtype=np.uint8)
     if island_patch:
-        # ~32% cloud cover in 5x5 dome around center, clear outside
-        acm[cy - 1 : cy + 2, cx - 1 : cx + 2] = 2  # 9/25 = 36% of 65% + add 3 cloudy pixels
+        # Scattered cumulus cluster inside sky dome, clear outside
         acm[cy, cx] = 3
-        acm[cy - 1, cx] = 3
-        acm[cy + 1, cx] = 2
+        acm[cy - 1, cx] = 2
+        acm[cy, cx + 1] = 2
+        acm[cy + 1, cx - 1] = 1
 
     return _AbiCloudGrid(
         satellite="GOES-19",
@@ -119,8 +119,8 @@ def test_assimilate_observed_cloud_cover_and_dry_wmo_thresholds():
         station_composite={"sky_cover_pct": 18, "sky_cover_dist_km": 35.0},
         is_nws_fallback=False,
     )
-    assert obs_cc == 29
-    assert final_cc >= 25
+    assert obs_cc == 32
+    assert final_cc >= 18
     assert _dry_wmo_from_cloud_cover(final_cc) == 2
     assert WeatherCondition.from_wmo_code(_dry_wmo_from_cloud_cover(final_cc)) == WeatherCondition.PARTLY_CLOUDY
 

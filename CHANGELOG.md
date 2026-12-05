@@ -2,6 +2,11 @@
 
 All notable changes to this service will be documented in this file.
 
+## [v1.13.1] - 2026-12-05
+
+### Coastal Cumulus Sky-Cover Calibration
+- Calibrated satellite sub-pixel cumulus weighting and partly-cloudy sky thresholds (`>= 18%`) while preventing distant (>20 km) airport clear-runway reports from overriding localized island/coastal cloud cover directly overhead.
+
 ## [v1.13.0] - 2026-12-05
 
 ### Real-Time Satellite Cloud Cover & Surface Sky Assimilation
