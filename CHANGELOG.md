@@ -2,6 +2,13 @@
 
 All notable changes to this service will be documented in this file.
 
+## [v1.12.3] - 2026-12-05
+
+### Stale Fallback Expiration & Coastal Hourly Recovery
+- Prevented stale fallback forecasts older than 30 minutes from being recycled across multi-hour upstream outages while keeping full multi-source cached forecasts resilient.
+- Extended coastal coordinate land-offset recovery to handle missing hourly gridpoint responses in addition to missing point lookups.
+- Extended upstream rate-limit backoff handling to honor longer server `Retry-After` windows up to 1 hour.
+
 ## [v1.12.2] - 2026-12-05
 
 ### Dry-Radar Condition Reconciliation, Solar UV & Upstream Resilience

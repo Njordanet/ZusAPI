@@ -246,3 +246,219 @@ async def test_open_meteo_429_triggers_cooldown_and_short_circuits():
     with pytest.raises(RuntimeError, match="cooldown"):
         await svc._fetch_open_meteo_ensemble(client, 24.92, -80.63)
     assert client.get.await_count == 2
+
+
+@pytest.mark.asyncio
+async def test_refresh_cached_fallback_expires_stale_degraded_nws_after_30m():
+    from datetime import timedelta
+    from app.models.weather import (
+        HourlyForecastModel,
+        ModelWeightDetail,
+        NowcastSummary,
+        WeatherDataModel,
+        WeatherResponse,
+    )
+
+    svc = WeatherProviderService()
+    now = datetime(2026, 12, 5, 19, 30, tzinfo=timezone.utc)
+
+    base_cur = WeatherDataModel(
+        cityName="Upper Keys",
+        temperature=29.0,
+        feelsLike=34.0,
+        condition=WeatherCondition.RAIN,
+        tempMin=26.0,
+        tempMax=30.0,
+        humidity=80,
+        windSpeed=16.0,
+        windDirection=90,
+        uvIndex=2.0,
+        airPressure=1016.0,
+        visibility=16.0,
+        timestamp=now - timedelta(minutes=45),
+        dominantModel="Regional Consensus",
+        observedWeatherCode=61,
+    )
+    base_hr = HourlyForecastModel(
+        time=now.replace(minute=0, second=0, microsecond=0),
+        temperature=29.0,
+        condition=WeatherCondition.RAIN,
+        wmoCode=61,
+        precipitationChance=30,
+        windSpeed=16.0,
+    )
+    degraded_resp = WeatherResponse(
+        current=base_cur,
+        hourly=[base_hr],
+        daily=[],
+        modelWeights=[],
+        nearbyStations=[],
+        alerts=[],
+        nowcast=NowcastSummary(summaryText="Dry", source="Test", points=[]),
+        timezone="America/New_York",
+        utcOffsetSeconds=-18000,
+    )
+
+    svc._cache["24.86:-80.74"] = {
+        "cached_at": now - timedelta(minutes=45),
+        "data": degraded_resp,
+    }
+    res = await svc._refresh_cached_fallback(
+        key="24.86:-80.74",
+        latitude=24.86,
+        longitude=-80.74,
+        city_name="Upper Keys",
+        cell_id="24.9:-80.7",
+        now=now,
+        station_composite=None,
+        nearby_stations=[],
+        active_alerts=[],
+        us_aqi=30,
+        pm25_val=5.0,
+        ozone_val=290.0,
+        tree_pollen_val=None,
+        grass_pollen_val=None,
+        weed_pollen_val=None,
+    )
+    assert res is None
+
+    # A true multi-model cached entry at 45m old is still refreshed and returned
+    multi_resp = degraded_resp.model_copy(
+        update={
+            "current": base_cur.model_copy(update={"dominantModel": "HRRR + ECMWF Blend"}),
+            "modelWeights": [
+                ModelWeightDetail(
+                    modelName="HRRR",
+                    weight=0.5,
+                    maeCelsius=0.8,
+                    biasCelsius=0.1,
+                    accuracyPercent=92.0,
+                    samplesVerified=25,
+                )
+            ],
+        }
+    )
+    svc._cache["24.86:-80.74"] = {
+        "cached_at": now - timedelta(minutes=45),
+        "data": multi_resp,
+    }
+    with patch("app.services.weather_provider.doppler_service.get_point_telemetry", new=AsyncMock(return_value=None)), \
+         patch("app.services.weather_provider.db_manager.get_cell_rls_metadata", new=AsyncMock(return_value={})):
+        res_multi = await svc._refresh_cached_fallback(
+            key="24.86:-80.74",
+            latitude=24.86,
+            longitude=-80.74,
+            city_name="Upper Keys",
+            cell_id="24.9:-80.7",
+            now=now,
+            station_composite=None,
+            nearby_stations=[],
+            active_alerts=[],
+            us_aqi=30,
+            pm25_val=5.0,
+            ozone_val=290.0,
+            tree_pollen_val=None,
+            grass_pollen_val=None,
+            weed_pollen_val=None,
+        )
+    assert res_multi is not None
+    assert res_multi.cached is True
+
+
+@pytest.mark.asyncio
+async def test_nws_fallback_recovers_when_forecast_hourly_returns_404():
+    svc = WeatherProviderService()
+    now = datetime(2026, 12, 5, 19, 0, tzinfo=timezone.utc)
+
+    def make_resp(status_code: int, payload: dict):
+        resp = MagicMock()
+        resp.status_code = status_code
+        resp.headers = {}
+        resp.json.return_value = payload
+        resp.raise_for_status.return_value = None
+        return resp
+
+    hourly_calls = []
+
+    async def fake_get(url: str, **kwargs):
+        if "/points/24.9879,-80.5161" in url:
+            return make_resp(
+                200,
+                {
+                    "properties": {
+                        "forecastHourly": "https://api.weather.gov/gridpoints/KEY/110,72/forecast/hourly",
+                        "forecast": "https://api.weather.gov/gridpoints/KEY/110,72/forecast",
+                        "timeZone": "America/New_York",
+                    }
+                },
+            )
+        if "/points/" in url:
+            return make_resp(
+                200,
+                {
+                    "properties": {
+                        "forecastHourly": "https://api.weather.gov/gridpoints/KEY/109,72/forecast/hourly",
+                        "forecast": "https://api.weather.gov/gridpoints/KEY/109,72/forecast",
+                        "timeZone": "America/New_York",
+                    }
+                },
+            )
+        if "KEY/110,72/forecast/hourly" in url:
+            hourly_calls.append(url)
+            return make_resp(404, {})
+        if "KEY/109,72/forecast/hourly" in url:
+            hourly_calls.append(url)
+            return make_resp(
+                200,
+                {
+                    "properties": {
+                        "elevation": {"value": 1.0},
+                        "periods": [
+                            {
+                                "startTime": "2026-12-05T14:00:00-05:00",
+                                "temperature": 81,
+                                "temperatureUnit": "F",
+                                "probabilityOfPrecipitation": {"value": 5},
+                                "dewpoint": {"value": 21.0},
+                                "relativeHumidity": {"value": 72},
+                                "windSpeed": "10 mph",
+                                "windDirection": "E",
+                                "shortForecast": "Sunny",
+                                "isDaytime": True,
+                            }
+                        ],
+                    }
+                },
+            )
+        if url.endswith("/forecast"):
+            return make_resp(200, {"properties": {"periods": []}})
+        raise AssertionError(f"Unexpected URL: {url}")
+
+    client = MagicMock()
+    client.get = AsyncMock(side_effect=fake_get)
+    with patch("app.services.weather_provider.doppler_service.get_point_telemetry", new=AsyncMock(return_value=None)), \
+         patch("app.services.weather_provider.db_manager.get_cell_rls_metadata", new=AsyncMock(return_value={})):
+        wx = await svc._fetch_nws_fallback_forecast(
+            client=client,
+            key="24.99:-80.52",
+            latitude=24.9879,
+            longitude=-80.5161,
+            city_name="Upper Keys",
+            cell_id="25.0:-80.5",
+            now=now,
+            tz_name="America/New_York",
+            utc_offset_sec=-18000,
+            nearby_stations=[],
+            station_composite=None,
+            active_alerts=[],
+            us_aqi=30,
+            pm25_val=5.0,
+            ozone_val=290.0,
+            tree_pollen_val=None,
+            grass_pollen_val=None,
+            weed_pollen_val=None,
+        )
+
+    assert len(hourly_calls) == 2
+    assert wx.current.condition == WeatherCondition.CLEAR
+    assert wx.hourly[0].precipitationChance == 5

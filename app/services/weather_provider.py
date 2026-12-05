@@ -804,7 +804,7 @@ class WeatherProviderService:
         if retry_after_header:
             try:
                 parsed = int(float(str(retry_after_header).strip()))
-                cooldown_sec = max(cooldown_sec, min(900, parsed))
+                cooldown_sec = max(cooldown_sec, min(3600, parsed))
             except (TypeError, ValueError):
                 pass
         self._open_meteo_cooldown_until = datetime.now(timezone.utc) + timedelta(seconds=cooldown_sec)
@@ -1693,10 +1693,20 @@ class WeatherProviderService:
         weed_pollen_val: Optional[float],
     ) -> Optional[WeatherResponse]:
         entry = self._cache.get(key)
-        if not entry or (now - entry["cached_at"]).total_seconds() > 10800:
+        if not entry:
+            return None
+        cache_age_sec = (now - entry["cached_at"]).total_seconds()
+        if cache_age_sec > 10800:
+            return None
+        entry_data: WeatherResponse = entry["data"]
+        is_degraded_entry = (
+            not entry_data.modelWeights
+            or entry_data.current.dominantModel == "Regional Consensus"
+        )
+        if is_degraded_entry and cache_age_sec > 1800:
             return None
 
-        cached_resp: WeatherResponse = entry["data"].model_copy(deep=True)
+        cached_resp: WeatherResponse = entry_data.model_copy(deep=True)
         now_hour = now.replace(minute=0, second=0, microsecond=0)
         future_hourly = [
             h
@@ -1765,27 +1775,61 @@ class WeatherProviderService:
         weed_pollen_val: Optional[float],
     ) -> WeatherResponse:
         nws_headers = {"Accept": "application/geo+json"}
-        pts_resp = await client.get(
-            f"{settings.nws_base_url}/points/{latitude:.4f},{longitude:.4f}",
-            headers=nws_headers,
-            timeout=6.0,
-        )
-        if pts_resp.status_code == 404:
-            for d_lat, d_lon in ((0.03, 0.0), (-0.03, 0.0), (0.0, 0.03), (0.0, -0.03)):
-                probe_resp = await client.get(
+        pts_props: Dict[str, Any] = {}
+        hourly_props: Dict[str, Any] = {}
+        periods: List[Dict[str, Any]] = []
+        daily_url: Optional[str] = None
+        last_err: Optional[Exception] = None
+
+        for d_lat, d_lon in (
+            (0.0, 0.0),
+            (0.03, 0.0),
+            (-0.03, 0.0),
+            (0.0, 0.03),
+            (0.0, -0.03),
+            (0.05, -0.05),
+            (-0.05, -0.05),
+        ):
+            try:
+                pts_resp = await client.get(
                     f"{settings.nws_base_url}/points/{latitude + d_lat:.4f},{longitude + d_lon:.4f}",
                     headers=nws_headers,
-                    timeout=5.0,
+                    timeout=6.0 if (d_lat == 0.0 and d_lon == 0.0) else 5.0,
                 )
-                if probe_resp.status_code == 200:
-                    pts_resp = probe_resp
-                    break
-        pts_resp.raise_for_status()
-        pts_props = pts_resp.json().get("properties", {})
-        hourly_url = pts_props.get("forecastHourly")
-        daily_url = pts_props.get("forecast")
-        if not hourly_url:
-            raise RuntimeError("NWS gridpoint forecastHourly URL unavailable")
+                if pts_resp.status_code != 200:
+                    last_err = RuntimeError(f"NWS points HTTP {pts_resp.status_code}")
+                    continue
+                cand_props = pts_resp.json().get("properties", {})
+                cand_hourly_url = cand_props.get("forecastHourly")
+                if not cand_hourly_url:
+                    last_err = RuntimeError("NWS gridpoint forecastHourly URL unavailable")
+                    continue
+                cand_hourly_resp = await client.get(
+                    cand_hourly_url, headers=nws_headers, timeout=6.5
+                )
+                if cand_hourly_resp.status_code != 200:
+                    last_err = RuntimeError(
+                        f"NWS forecastHourly HTTP {cand_hourly_resp.status_code}"
+                    )
+                    continue
+                cand_hourly_props = cand_hourly_resp.json().get("properties", {})
+                cand_periods = cand_hourly_props.get("periods") or []
+                if not cand_periods:
+                    last_err = RuntimeError("NWS forecastHourly returned zero periods")
+                    continue
+                pts_props = cand_props
+                hourly_props = cand_hourly_props
+                periods = cand_periods
+                daily_url = cand_props.get("forecast")
+                break
+            except Exception as exc:
+                last_err = exc
+                continue
+
+        if not periods:
+            if last_err is not None:
+                raise last_err
+            raise RuntimeError("NWS gridpoint forecastHourly unavailable")
 
         eff_tz = str(pts_props.get("timeZone") or tz_name or "UTC")
         eff_offset = utc_offset_sec
@@ -1797,27 +1841,14 @@ class WeatherProviderService:
         except Exception:
             tz_obj = timezone(timedelta(seconds=eff_offset))
 
-        async def _safe_daily_get() -> Optional[Dict[str, Any]]:
-            if not daily_url:
-                return None
+        daily_json: Optional[Dict[str, Any]] = None
+        if daily_url:
             try:
                 r = await client.get(daily_url, headers=nws_headers, timeout=6.5)
                 if r.status_code == 200:
-                    return r.json()
+                    daily_json = r.json()
             except Exception:
-                pass
-            return None
-
-        hourly_resp, daily_json = await asyncio.gather(
-            client.get(hourly_url, headers=nws_headers, timeout=6.5),
-            _safe_daily_get(),
-        )
-        hourly_resp.raise_for_status()
-        hourly_json = hourly_resp.json()
-        hourly_props = hourly_json.get("properties", {})
-        periods = hourly_props.get("periods") or []
-        if not periods:
-            raise RuntimeError("NWS forecastHourly returned zero periods")
+                daily_json = None
 
         elev_val = (hourly_props.get("elevation") or {}).get("value")
         target_elevation = float(elev_val) if elev_val is not None else 0.0
