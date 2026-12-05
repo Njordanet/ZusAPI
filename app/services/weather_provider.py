@@ -24,6 +24,7 @@ from app.services.db import db_manager, eval_diurnal_bias
 from app.services.station_service import station_service, calc_relative_humidity, parse_metar_wx
 from app.services.doppler_service import doppler_service
 from app.services.lightning_service import lightning_service
+from app.services.satellite_cloud_service import satellite_cloud_service
 from app.services.http_client import http_pool
 
 
@@ -745,6 +746,43 @@ def _reconcile_dry_radar_wmo(
             dry_wmo = 0
         return dry_wmo, WeatherCondition.from_wmo_code(dry_wmo)
     return wmo_code, WeatherCondition.from_wmo_code(wmo_code)
+
+
+def _dry_wmo_from_cloud_cover(cloud_pct: int) -> int:
+    if cloud_pct >= 82:
+        return 3
+    if cloud_pct >= 25:
+        return 2
+    return 0
+
+
+def _assimilate_observed_cloud_cover(
+    nwp_cloud: Optional[float],
+    sat_cloud: Optional[int],
+    station_composite: Optional[Dict[str, Any]],
+    is_nws_fallback: bool = False,
+) -> Tuple[int, Optional[int]]:
+    nwp_cc = float(nwp_cloud) if nwp_cloud is not None else 20.0
+    st_cloud = station_composite.get("sky_cover_pct") if station_composite else None
+    st_dist = station_composite.get("sky_cover_dist_km") if station_composite else None
+
+    if sat_cloud is not None:
+        if st_cloud is not None and st_dist is not None and float(st_dist) <= 25.0:
+            obs_cc = int(round(0.60 * float(sat_cloud) + 0.40 * float(st_cloud)))
+        elif st_cloud is not None:
+            obs_cc = int(round(0.80 * float(sat_cloud) + 0.20 * float(st_cloud)))
+        else:
+            obs_cc = int(sat_cloud)
+        final_cc = obs_cc if is_nws_fallback else int(round(0.85 * obs_cc + 0.15 * nwp_cc))
+        return max(0, min(100, final_cc)), max(0, min(100, obs_cc))
+
+    if st_cloud is not None and st_dist is not None and float(st_dist) <= 45.0:
+        st_w = max(0.35, min(0.75, 1.0 - (float(st_dist) / 60.0)))
+        obs_cc = int(round(float(st_cloud)))
+        final_cc = int(round(st_w * float(st_cloud) + (1.0 - st_w) * nwp_cc))
+        return max(0, min(100, final_cc)), max(0, min(100, obs_cc))
+
+    return max(0, min(100, int(round(nwp_cc)))), None
 
 
 def _parse_nws_wind_kmh(wind_str: Optional[str]) -> Tuple[float, float]:
@@ -1599,6 +1637,24 @@ class WeatherProviderService:
             current_model.cloudCover = reconciled_cc
             if h0 is not None:
                 h0.cloudCover = reconciled_cc
+        base_cc = float(
+            h0.cloudCover
+            if (h0 and h0.cloudCover is not None)
+            else (current_model.cloudCover if current_model.cloudCover is not None else 25)
+        )
+        sat_sample = satellite_cloud_service.query_cloud_cover(latitude, longitude)
+        sat_cc = int(sat_sample["cloud_cover_pct"]) if sat_sample else None
+        final_cc, obs_cc = _assimilate_observed_cloud_cover(
+            nwp_cloud=base_cc,
+            sat_cloud=sat_cc,
+            station_composite=station_composite,
+            is_nws_fallback=is_nws_fb,
+        )
+        current_model.cloudCover = final_cc
+        current_model.observedCloudCover = obs_cc
+        if observed_wmo < 45 and obs_cc is not None:
+            observed_wmo = _dry_wmo_from_cloud_cover(final_cc)
+            observed_cond = WeatherCondition.from_wmo_code(observed_wmo)
         curr_wb = calc_wet_bulb_c(final_temp, float(curr_hum))
         curr_pt = classify_precip_type(
             temp_c=final_temp,
@@ -1654,6 +1710,7 @@ class WeatherProviderService:
             h0.feelsLike = final_feels
             h0.wmoCode = observed_wmo
             h0.condition = observed_cond
+            h0.cloudCover = final_cc
             h0.humidity = curr_hum
             h0.dewPoint = dewpoint_c
             h0.windSpeed = round(wind_kmh, 1)
@@ -1663,6 +1720,17 @@ class WeatherProviderService:
             h0.visibilityKm = round(visibility_km, 2)
             h0.wetBulbTemperature = curr_wb
             h0.precipType = curr_pt
+            cloud_delta_fb = float(final_cc) - base_cc
+            if obs_cc is not None and abs(cloud_delta_fb) >= 5.0:
+                for decay_idx, decay_factor in ((1, 0.60), (2, 0.30)):
+                    if decay_idx < len(hourly_models):
+                        hk = hourly_models[decay_idx]
+                        hk_base_cc = float(hk.cloudCover if hk.cloudCover is not None else base_cc)
+                        hk_new_cc = max(0, min(100, int(round(hk_base_cc + cloud_delta_fb * decay_factor))))
+                        hk.cloudCover = hk_new_cc
+                        if hk.wmoCode < 45:
+                            hk.wmoCode = _dry_wmo_from_cloud_cover(hk_new_cc)
+                            hk.condition = WeatherCondition.from_wmo_code(hk.wmoCode)
             if abs(temp_delta_now) >= 0.1:
                 for decay_idx, decay_factor in ((1, 0.55), (2, 0.25)):
                     if decay_idx < len(hourly_models):
@@ -2313,6 +2381,40 @@ class WeatherProviderService:
                         hourly_list[0].model_copy(update={"wmoCode": rec_wmo, "condition": rec_cond}),
                         *hourly_list[1:],
                     ]
+        eff_wmo = int(cur_updates.get("observedWeatherCode", curr_wmo))
+        sat_sample = satellite_cloud_service.query_cloud_cover(latitude, longitude)
+        sat_cc = int(sat_sample["cloud_cover_pct"]) if sat_sample else None
+        if sat_cc is not None or (st_comp and st_comp.get("sky_cover_pct") is not None):
+            nwp_base_cc = float(
+                cur.cloudCover
+                if cur.cloudCover is not None
+                else (h0.cloudCover if (h0 and h0.cloudCover is not None) else 25)
+            )
+            final_cc, obs_cc = _assimilate_observed_cloud_cover(
+                nwp_cloud=nwp_base_cc,
+                sat_cloud=sat_cc,
+                station_composite=st_comp,
+                is_nws_fallback=(cur.dominantModel == "Regional Consensus"),
+            )
+            cur_updates["cloudCover"] = final_cc
+            cur_updates["observedCloudCover"] = obs_cc
+            if eff_wmo < 45 and obs_cc is not None:
+                sky_wmo = _dry_wmo_from_cloud_cover(final_cc)
+                sky_cond = WeatherCondition.from_wmo_code(sky_wmo)
+                cur_updates["observedWeatherCode"] = sky_wmo
+                cur_updates["condition"] = sky_cond
+                if hourly_list:
+                    hourly_list = [
+                        hourly_list[0].model_copy(
+                            update={"wmoCode": sky_wmo, "condition": sky_cond, "cloudCover": final_cc}
+                        ),
+                        *hourly_list[1:],
+                    ]
+            elif hourly_list:
+                hourly_list = [
+                    hourly_list[0].model_copy(update={"cloudCover": final_cc}),
+                    *hourly_list[1:],
+                ]
         updated_cur = cur.model_copy(update=cur_updates) if cur_updates else cur
         resp_updates: Dict[str, Any] = {
             "current": updated_cur,
@@ -3730,10 +3832,23 @@ class WeatherProviderService:
                 cloud_cover=cloud_cover_pct,
                 is_nws_fallback=False,
             )
+            base_cloud_pct = float(cloud_cover_pct)
+            sat_sample = satellite_cloud_service.query_cloud_cover(latitude, longitude)
+            sat_cc = int(sat_sample["cloud_cover_pct"]) if sat_sample else None
+            cloud_cover_pct, observed_cloud_pct = _assimilate_observed_cloud_cover(
+                nwp_cloud=base_cloud_pct,
+                sat_cloud=sat_cc,
+                station_composite=station_composite,
+                is_nws_fallback=False,
+            )
+            if observed_wmo < 45 and observed_cloud_pct is not None:
+                observed_wmo = _dry_wmo_from_cloud_cover(cloud_cover_pct)
+                current_condition = WeatherCondition.from_wmo_code(observed_wmo)
             if observed_wmo >= 51:
                 cloud_cover_pct = max(cloud_cover_pct, 88)
             elif observed_wmo == 3:
                 cloud_cover_pct = max(cloud_cover_pct, 85)
+            cloud_delta_now = float(cloud_cover_pct) - base_cloud_pct
 
             curr_cape = float(
                 hourly_models[0].capeJkg
@@ -3884,6 +3999,14 @@ class WeatherProviderService:
                 for decay_idx, decay_factor in decay_schedule:
                     if decay_idx < len(hourly_models):
                         hk = hourly_models[decay_idx]
+                        if observed_cloud_pct is not None and abs(cloud_delta_now) >= 5.0 and decay_idx in (1, 2):
+                            c_decay = 0.60 if decay_idx == 1 else 0.30
+                            hk_base_cc = float(hk.cloudCover if hk.cloudCover is not None else base_cloud_pct)
+                            hk_new_cc = max(0, min(100, int(round(hk_base_cc + cloud_delta_now * c_decay))))
+                            hk.cloudCover = hk_new_cc
+                            if hk.wmoCode < 45:
+                                hk.wmoCode = _dry_wmo_from_cloud_cover(hk_new_cc)
+                                hk.condition = WeatherCondition.from_wmo_code(hk.wmoCode)
                         if abs(temp_delta_now) >= 0.1:
                             adj_delta = round(temp_delta_now * decay_factor, 1)
                             hk.temperature = round(hk.temperature + adj_delta, 1)
@@ -4319,6 +4442,7 @@ class WeatherProviderService:
                 nowcastSummary=nowcast_obj.summaryText,
                 windGust=wind_gust_kmh,
                 cloudCover=cloud_cover_pct,
+                observedCloudCover=observed_cloud_pct,
                 precipIntensityMmHr=round(curr_precip_mmhr, 2),
                 observedWeatherCode=observed_wmo,
                 capeJkg=round(curr_cape, 1),

@@ -2,6 +2,14 @@
 
 All notable changes to this service will be documented in this file.
 
+## [v1.13.0] - 2026-12-05
+
+### Real-Time Satellite Cloud Cover & Surface Sky Assimilation
+- **Live 2 km Geostationary Satellite Cloud Mask**:
+  - Added real-time 5-minute satellite cloud-mask ingestion covering North America day and night so narrow coastal and island cloud bands are captured even when forecast grids show clear skies.
+- **Surface Station Sky-Cover Parsing & Blending**:
+  - Added automated airport ceilometer sky-layer parsing (`CLR`, `FEW`, `SCT`, `BKN`, `OVC`) and distance-weighted blending with satellite sky dome observations, propagating adjustments smoothly across current and near-term dry hours without altering active precipitation or storm alerts.
+
 ## [v1.12.3] - 2026-12-05
 
 ### Stale Fallback Expiration & Coastal Hourly Recovery

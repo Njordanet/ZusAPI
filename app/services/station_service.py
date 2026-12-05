@@ -1,5 +1,6 @@
 import asyncio
 import math
+import re
 import statistics
 import weakref
 from collections import OrderedDict
@@ -53,6 +54,45 @@ def _parse_wind_dir(val: Any) -> Optional[int]:
         return deg
     except Exception:
         return None
+
+
+def parse_metar_sky_cover(
+    cover: Optional[str] = None,
+    clouds: Optional[List[Dict[str, Any]]] = None,
+    raw_metar: Optional[str] = None,
+) -> Optional[int]:
+    """Converts METAR / NWS sky cover tokens (CLR/FEW/SCT/BKN/OVC) into a 0-100% cloud cover estimate."""
+    sky_map = {
+        "SKC": 5,
+        "CLR": 5,
+        "CAVOK": 5,
+        "NSC": 5,
+        "NCD": 5,
+        "FEW": 22,
+        "SCT": 45,
+        "BKN": 75,
+        "OVC": 98,
+        "OVX": 98,
+        "VV": 98,
+    }
+    vals: List[int] = []
+    if cover:
+        tok = str(cover).strip().upper()
+        if tok in sky_map:
+            vals.append(sky_map[tok])
+    if isinstance(clouds, list):
+        for layer in clouds:
+            if not isinstance(layer, dict):
+                continue
+            tok = str(layer.get("cover") or layer.get("amount") or "").strip().upper()
+            if tok in sky_map:
+                vals.append(sky_map[tok])
+    if not vals and raw_metar:
+        for m in re.finditer(r"\b(OVC|BKN|SCT|FEW|CLR|SKC|OVX|VV)\d{0,3}\b", str(raw_metar).upper()):
+            tok = m.group(1)
+            if tok in sky_map:
+                vals.append(sky_map[tok])
+    return max(vals) if vals else None
 
 
 def parse_metar_visib_km(visib_val: Any) -> Optional[float]:
@@ -390,6 +430,9 @@ class HyperlocalStationService:
         vis_w = 0.0
         blended_hum = 0.0
         hum_w = 0.0
+        blended_sky = 0.0
+        sky_w = 0.0
+        sky_dists: List[float] = []
 
         for c in valid_for_blend:
             elev_diff_km = abs(c["elev_m"] - target_elev_m) / 1000.0
@@ -430,6 +473,11 @@ class HyperlocalStationService:
             if c.get("humidity") is not None:
                 blended_hum += float(c["humidity"]) * w
                 hum_w += w
+            if c.get("sky_cover_pct") is not None and c["dist_km"] <= 65.0:
+                s_w = 1.0 / ((c["dist_km"] + 4.0) ** 1.5)
+                blended_sky += float(c["sky_cover_pct"]) * s_w
+                sky_w += s_w
+                sky_dists.append(float(c["dist_km"]))
 
         closest = valid_for_blend[0]
         active_wx_station = next(
@@ -495,6 +543,8 @@ class HyperlocalStationService:
                 for c in valid_for_blend
                 if c["dist_km"] <= 25.0
             ),
+            "sky_cover_pct": int(round(blended_sky / sky_w)) if sky_w > 0 else None,
+            "sky_cover_dist_km": round(min(sky_dists), 2) if sky_dists else None,
         }
         return verified_readings, composite
 
@@ -578,6 +628,10 @@ class HyperlocalStationService:
             elif "fog" in text_desc:
                 wx_str_nws = "FG"
             wx_cond, wx_wmo, wx_mmhr = parse_metar_wx(wx_str_nws, precip_in_nws)
+            sky_pct_nws = parse_metar_sky_cover(
+                clouds=obs_props.get("cloudLayers"),
+                raw_metar=raw_metar,
+            )
 
             return {
                 "station_id": st_id,
@@ -601,6 +655,7 @@ class HyperlocalStationService:
                 "wx_wmo": wx_wmo,
                 "precip_mmhr": wx_mmhr,
                 "has_precip_gauge": precip_val is not None,
+                "sky_cover_pct": sky_pct_nws,
                 "obs_age_min": round(max(0.0, age_min), 1),
             }
         except Exception:
@@ -725,6 +780,11 @@ class HyperlocalStationService:
                                 str(wx_str) if wx_str else None,
                                 float(precip_in) if precip_in is not None else None,
                             )
+                            sky_pct = parse_metar_sky_cover(
+                                cover=m.get("cover"),
+                                clouds=m.get("clouds"),
+                                raw_metar=m.get("rawOb"),
+                            )
 
                             dist_km = haversine_km(lat, lon, float(s_lat), float(s_lon))
                             raw_temp_c = float(temp)
@@ -759,6 +819,7 @@ class HyperlocalStationService:
                                     "wx_wmo": wx_wmo,
                                     "precip_mmhr": wx_mmhr,
                                     "has_precip_gauge": precip_in is not None,
+                                    "sky_cover_pct": sky_pct,
                                     "obs_age_min": round(max(0.0, age_min), 1),
                                 }
                             )

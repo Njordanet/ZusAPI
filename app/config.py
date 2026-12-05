@@ -65,6 +65,7 @@ class Settings(BaseSettings):
     zus_accuracy_v2: bool = True  # Runtime kill-switch for accuracy v2 algorithms
     zus_accuracy_v3: bool = True
     glm_enabled: bool = True
+    satellite_cloud_enabled: bool = True
     mrms_dualpol_enabled: bool = True
     benchmark_panel_enabled: bool = True
     nwp_cache_grid_deg: float = 0.08

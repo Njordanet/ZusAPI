@@ -12,6 +12,7 @@ from app.services.weather_provider import weather_service
 from app.services.doppler_service import doppler_service
 from app.services.mrms_dualpol_service import mrms_dualpol_service
 from app.services.lightning_service import lightning_service
+from app.services.satellite_cloud_service import satellite_cloud_service
 from app.services.http_client import http_pool
 
 BENCHMARK_CELLS: List[Tuple[str, float, float, str]] = [
@@ -75,6 +76,23 @@ async def _background_lightning_loop():
         except Exception as e:
             print(f"⚠️ Lightning ingestion loop warning: {e}")
         await asyncio.sleep(60)
+
+
+async def _background_satellite_cloud_loop():
+    """
+    Refreshes NOAA GOES-East / GOES-West 2km Clear Sky Mask (ABI-L2-ACMC) every 5 minutes
+    so live overhead cloud cover reflects island and coastal cumulus streets.
+    """
+    await asyncio.sleep(2)
+    while True:
+        try:
+            if settings.satellite_cloud_enabled:
+                await satellite_cloud_service.refresh_latest_clouds()
+        except asyncio.CancelledError:
+            break
+        except Exception as e:
+            print(f"⚠️ Satellite cloud ingestion loop warning: {e}")
+        await asyncio.sleep(300)
 
 
 async def _background_verification_loop():
@@ -177,11 +195,13 @@ async def lifespan(app: FastAPI):
     await db_manager.connect()
     doppler_task = asyncio.create_task(_background_doppler_loop())
     lightning_task = asyncio.create_task(_background_lightning_loop())
+    sat_cloud_task = asyncio.create_task(_background_satellite_cloud_loop())
     bg_task = asyncio.create_task(_background_verification_loop())
     widget_warm_task = asyncio.create_task(_background_widget_warm_loop())
     yield
     doppler_task.cancel()
     lightning_task.cancel()
+    sat_cloud_task.cancel()
     bg_task.cancel()
     widget_warm_task.cancel()
     await http_pool.close()

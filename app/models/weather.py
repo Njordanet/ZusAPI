@@ -193,6 +193,7 @@ class WeatherDataModel(BaseModel):
     nowcastSummary: Optional[str] = None
     windGust: Optional[float] = None
     cloudCover: Optional[int] = None
+    observedCloudCover: Optional[int] = None
     precipIntensityMmHr: float = 0.0
     observedWeatherCode: Optional[int] = None
     capeJkg: Optional[float] = None
