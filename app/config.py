@@ -51,6 +51,11 @@ class Settings(BaseSettings):
     apple_key_id: str = ""
     apple_private_key_pem: str = ""
 
+    # Sign in with Apple Token Revocation (App Store 5.1.1(v))
+    apple_signin_team_id: str = ""
+    apple_signin_key_id: str = ""
+    apple_signin_private_key_pem: str = ""
+
     # Google Play Billing & Real-Time Developer Notifications
     google_play_package_name: str = "com.zuscast.mobile"
     google_service_account_json: str = ""

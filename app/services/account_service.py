@@ -740,7 +740,13 @@ class AccountService:
         ).hexdigest()
 
         # Determine target tier and expiration
-        status_val = "revoked" if revocation_date_ms else "active"
+        offer_type = tx_data.get("offerType")
+        if revocation_date_ms:
+            status_val = "revoked"
+        elif offer_type == 1:
+            status_val = "trialing"
+        else:
+            status_val = "active"
         if product_id.endswith(".lifetime") or "lifetime" in product_id.lower():
             tier_val = "lifetime"
             expires_at_val = None
@@ -873,7 +879,7 @@ class AccountService:
                     elif notification_type == "DID_FAIL_TO_RENEW":
                         new_status = "grace_period"
                     elif notification_type in ("SUBSCRIBED", "DID_RENEW"):
-                        new_status = "active"
+                        new_status = "trialing" if tx.get("offerType") == 1 else "active"
 
                     expires_at = ent.get("expires_at")
                     if tx.get("expiresDate"):
@@ -1142,36 +1148,126 @@ class AccountService:
         return {"status": "processed"}
 
     # -------------------------------------------------------------------------
-    # Account Deletion (GDPR / CCPA / Store Compliance)
+    # Account Deletion (GDPR / CCPA / Store Compliance + Apple 5.1.1(v))
     # -------------------------------------------------------------------------
 
-    async def delete_account(self, user_id: str) -> Dict[str, Any]:
+    def _build_apple_signin_client_secret(self) -> Optional[str]:
+        if (
+            not settings.apple_signin_team_id
+            or not settings.apple_signin_key_id
+            or not settings.apple_signin_private_key_pem
+        ):
+            return None
+
+        now_ts = int(time.time())
+        private_key = settings.apple_signin_private_key_pem.replace("\\n", "\n")
+        claims = {
+            "iss": settings.apple_signin_team_id,
+            "iat": now_ts,
+            "exp": now_ts + 300,
+            "aud": "https://appleid.apple.com",
+            "sub": settings.apple_bundle_id or "com.zuscast.mobile",
+        }
+        return jwt.encode(
+            claims,
+            private_key,
+            algorithm="ES256",
+            headers={"kid": settings.apple_signin_key_id},
+        )
+
+    async def _revoke_apple_signin_code(self, authorization_code: str) -> bool:
+        client_secret = self._build_apple_signin_client_secret()
+        if not client_secret or not authorization_code:
+            return False
+
+        client_id = settings.apple_bundle_id or "com.zuscast.mobile"
+        client = http_pool.get_client()
+
+        try:
+            token_res = await client.post(
+                "https://appleid.apple.com/auth/token",
+                data={
+                    "client_id": client_id,
+                    "client_secret": client_secret,
+                    "code": authorization_code,
+                    "grant_type": "authorization_code",
+                },
+                headers={"Content-Type": "application/x-www-form-urlencoded"},
+                timeout=10.0,
+            )
+            if token_res.status_code != 200:
+                logger.warning(
+                    f"Apple token exchange for revocation returned {token_res.status_code}"
+                )
+                return False
+
+            token_data = token_res.json()
+            token_to_revoke = token_data.get("refresh_token") or token_data.get("access_token")
+            token_hint = "refresh_token" if token_data.get("refresh_token") else "access_token"
+            if not token_to_revoke:
+                return False
+
+            revoke_res = await client.post(
+                "https://appleid.apple.com/auth/revoke",
+                data={
+                    "client_id": client_id,
+                    "client_secret": client_secret,
+                    "token": token_to_revoke,
+                    "token_type_hint": token_hint,
+                },
+                headers={"Content-Type": "application/x-www-form-urlencoded"},
+                timeout=10.0,
+            )
+            if revoke_res.status_code not in (200, 204):
+                logger.warning(f"Apple token revoke returned {revoke_res.status_code}")
+                return False
+            return True
+        except Exception as e:
+            logger.warning(f"Apple Sign-In token revocation failed: {e}")
+            return False
+
+    async def delete_account(
+        self, user_id: str, apple_authorization_code: Optional[str] = None
+    ) -> Dict[str, Any]:
         """
         Completely removes user from Supabase Auth admin API, cascading profile and entitlement tables.
-        Guarantees zero residual state.
+        Revokes Sign in with Apple tokens when authorization code is supplied.
         """
+        apple_revoked = False
+        if apple_authorization_code:
+            apple_revoked = await self._revoke_apple_signin_code(apple_authorization_code)
+
         headers = _get_supabase_headers()
         client = http_pool.get_client()
 
-        # Delete auth user
+        # Delete auth user first and verify response
         auth_del_url = _get_supabase_auth_url(f"admin/users/{user_id}")
-        await client.delete(auth_del_url, headers=headers)
+        auth_res = await client.delete(auth_del_url, headers=headers)
+        if auth_res.status_code not in (200, 204, 404):
+            logger.error(
+                f"Failed to delete Supabase auth user {user_id}: {auth_res.status_code} {auth_res.text}"
+            )
+            raise HTTPException(
+                status_code=status.HTTP_502_BAD_GATEWAY,
+                detail="Unable to complete account deletion right now. Please try again.",
+            )
 
         # Ensure database tables are purged
-        await client.delete(
-            _get_supabase_rest_url(f"user_entitlements?user_id=eq.{user_id}"),
-            headers=headers,
-        )
-        await client.delete(
-            _get_supabase_rest_url(f"user_profiles?user_id=eq.{user_id}"),
-            headers=headers,
-        )
-        await client.delete(
-            _get_supabase_rest_url(f"user_sync_state?user_id=eq.{user_id}"),
-            headers=headers,
-        )
+        for table in ("user_entitlements", "user_profiles", "user_sync_state"):
+            tbl_res = await client.delete(
+                _get_supabase_rest_url(f"{table}?user_id=eq.{user_id}"),
+                headers=headers,
+            )
+            if tbl_res.status_code not in (200, 204, 404):
+                logger.error(
+                    f"Failed to purge {table} for {user_id}: {tbl_res.status_code} {tbl_res.text}"
+                )
+                raise HTTPException(
+                    status_code=status.HTTP_502_BAD_GATEWAY,
+                    detail="Unable to purge account records completely. Please try again.",
+                )
 
-        return {"deleted": True, "user_id": user_id}
+        return {"deleted": True, "user_id": user_id, "apple_revoked": apple_revoked}
 
     # -------------------------------------------------------------------------
     # Admin Founder Management

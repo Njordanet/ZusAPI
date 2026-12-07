@@ -2,6 +2,13 @@
 
 All notable changes to this service will be documented in this file.
 
+## [v1.14.0] - 2026-12-07
+
+### Account Deletion Token Revocation & Free-Trial Entitlement Tracking
+- **Sign in with Apple Token Revocation**: Added server-side Sign in with Apple token revocation during account deletion so revoking an account cleanly disconnects Apple credentials alongside removing cloud sync state.
+- **Strict Deletion Error Handling**: Hardened account deletion to propagate upstream deletion failures rather than silently reporting partial success.
+- **Free-Trial Entitlement Status**: Added App Store introductory free-trial detection (`trialing`) for subscription verification and entitlement sync.
+
 ## [v1.13.1] - 2026-12-05
 
 ### Coastal Cumulus Sky-Cover Calibration

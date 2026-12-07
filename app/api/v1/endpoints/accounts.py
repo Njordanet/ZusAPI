@@ -14,6 +14,7 @@ from app.models.accounts import (
     CreateFounderCodesResponse,
     AdminGrantFounderRequest,
     AdminGrantFounderResponse,
+    DeleteAccountRequest,
 )
 from app.services.account_service import account_service
 
@@ -160,12 +161,19 @@ async def google_webhook(
 
 
 @router.delete("/me")
-async def delete_me(user_id: str = Depends(get_current_user_id)):
+async def delete_me(
+    body: Optional[DeleteAccountRequest] = Body(default=None),
+    user_id: str = Depends(get_current_user_id),
+):
     """
     Permanently deletes user account, profile, and entitlement records.
+    Revokes Sign in with Apple tokens when authorization code is provided.
     Store compliance & GDPR/CCPA erasure.
     """
-    return await account_service.delete_account(user_id)
+    apple_code = body.apple_authorization_code if body else None
+    return await account_service.delete_account(
+        user_id, apple_authorization_code=apple_code
+    )
 
 
 @router.post("/admin/founder-codes", response_model=CreateFounderCodesResponse)

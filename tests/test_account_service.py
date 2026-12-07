@@ -127,3 +127,84 @@ def test_account_service_source_contract_assertions():
     for pattern in ["user_profiles?id=", "times_redeemed", "\"code_redemption\"", "\"google_play\""]:
         assert content.count(pattern) == 0, f"Found forbidden pattern '{pattern}' in account_service.py"
 
+
+@pytest.mark.asyncio
+async def test_verify_apple_purchase_trialing_status():
+    from unittest.mock import AsyncMock, MagicMock
+    from app.services.account_service import account_service
+    from app.models.accounts import AppleVerifyRequest, EntitlementResponse
+
+    mock_client = AsyncMock()
+    patch_res = MagicMock()
+    patch_res.status_code = 200
+    mock_client.patch.return_value = patch_res
+
+    current_free = EntitlementResponse(user_id="u-trial", tier="free", status="active")
+    expected_trial = EntitlementResponse(
+        user_id="u-trial",
+        tier="pro",
+        status="trialing",
+        product_id="com.zuscast.mobile.pro.annual",
+        source="app_store",
+        is_pro=True,
+        auto_renew=True,
+    )
+
+    tx_payload = {
+        "originalTransactionId": "1000000999",
+        "productId": "com.zuscast.mobile.pro.annual",
+        "expiresDate": 1893456000000,
+        "offerType": 1,
+    }
+
+    with patch("app.services.account_service.http_pool.get_client", return_value=mock_client), \
+         patch("app.services.account_service.settings") as mock_settings, \
+         patch.object(account_service, "_verify_apple_jws", return_value=tx_payload), \
+         patch.object(account_service, "get_entitlement", new_callable=AsyncMock, side_effect=[current_free, expected_trial]):
+        mock_settings.supabase_url = "https://example.supabase.co"
+        mock_settings.supabase_service_role_key = "sb_secret_test"
+
+        res = await account_service.verify_apple_purchase(
+            "u-trial",
+            AppleVerifyRequest(signed_transaction_info="dummy.jws.sig"),
+        )
+        assert res.status == "trialing"
+        assert res.is_pro is True
+        patch_json = mock_client.patch.call_args.kwargs["json"]
+        assert patch_json["status"] == "trialing"
+
+
+@pytest.mark.asyncio
+async def test_delete_account_revokes_apple_and_propagates_failure():
+    from unittest.mock import AsyncMock, MagicMock
+    from app.services.account_service import account_service
+
+    mock_client = AsyncMock()
+    ok_res = MagicMock(status_code=200)
+    ok_res.json.return_value = {"refresh_token": "rt_123"}
+    mock_client.post.return_value = ok_res
+    mock_client.delete.return_value = MagicMock(status_code=204)
+
+    with patch("app.services.account_service.http_pool.get_client", return_value=mock_client), \
+         patch("app.services.account_service.settings") as mock_settings, \
+         patch.object(account_service, "_build_apple_signin_client_secret", return_value="jwt_secret"):
+        mock_settings.supabase_url = "https://example.supabase.co"
+        mock_settings.supabase_service_role_key = "sb_secret_test"
+        mock_settings.apple_bundle_id = "com.zuscast.mobile"
+
+        result = await account_service.delete_account("u-del", apple_authorization_code="code_xyz")
+        assert result == {"deleted": True, "user_id": "u-del", "apple_revoked": True}
+        assert mock_client.post.await_count == 2
+        assert mock_client.delete.await_count == 4
+
+    # Failure propagation when Supabase auth delete returns 500
+    fail_client = AsyncMock()
+    fail_client.delete.return_value = MagicMock(status_code=500, text="internal error")
+    with patch("app.services.account_service.http_pool.get_client", return_value=fail_client), \
+         patch("app.services.account_service.settings") as mock_settings:
+        mock_settings.supabase_url = "https://example.supabase.co"
+        mock_settings.supabase_service_role_key = "sb_secret_test"
+        with pytest.raises(HTTPException) as exc_info:
+            await account_service.delete_account("u-fail")
+        assert exc_info.value.status_code == 502
+

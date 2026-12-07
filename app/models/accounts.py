@@ -64,3 +64,7 @@ class AdminGrantFounderRequest(BaseModel):
 class AdminGrantFounderResponse(BaseModel):
     updated_count: int
     grant_tier: str
+
+
+class DeleteAccountRequest(BaseModel):
+    apple_authorization_code: Optional[str] = None
