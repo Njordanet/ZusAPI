@@ -208,3 +208,100 @@ async def test_delete_account_revokes_apple_and_propagates_failure():
             await account_service.delete_account("u-fail")
         assert exc_info.value.status_code == 502
 
+
+@pytest.mark.asyncio
+async def test_redeem_founder_code_preserves_existing_founder_or_lifetime():
+    from unittest.mock import AsyncMock, MagicMock
+    from app.services.account_service import account_service, _REDEMPTION_FAILED_ATTEMPTS
+    from app.models.accounts import EntitlementResponse
+
+    for existing_tier in ("founder", "lifetime"):
+        _REDEMPTION_FAILED_ATTEMPTS.clear()
+        get_res = MagicMock()
+        get_res.status_code = 200
+        get_res.json.return_value = [{"tier": existing_tier, "status": "active"}]
+
+        mock_client = AsyncMock()
+        mock_client.get.return_value = get_res
+
+        expected = EntitlementResponse(
+            user_id=f"u-{existing_tier}",
+            tier=existing_tier,
+            status="active",
+            is_pro=True,
+            is_lifetime=True,
+            is_founder=(existing_tier == "founder"),
+        )
+
+        with patch("app.services.account_service.http_pool.get_client", return_value=mock_client), \
+             patch("app.services.account_service.settings") as mock_settings, \
+             patch.object(account_service, "get_entitlement", new_callable=AsyncMock, return_value=expected):
+            mock_settings.supabase_url = "https://example.supabase.co"
+            mock_settings.supabase_service_role_key = "sb_secret_test"
+
+            res = await account_service.redeem_founder_code(
+                f"u-{existing_tier}",
+                "ZUS-FOUNDER-AAAA-BBBB",
+                "ip-preserve",
+            )
+            assert res.tier == existing_tier
+            assert res.is_pro is True
+            assert mock_client.post.await_count == 0
+
+
+@pytest.mark.asyncio
+async def test_apple_webhook_preserves_lifetime_tier():
+    from unittest.mock import AsyncMock, MagicMock
+    from app.services.account_service import account_service
+
+    outer_payload = {
+        "notificationType": "EXPIRED",
+        "data": {"signedTransactionInfo": "dummy.tx.jws"},
+    }
+    tx_payload = {"originalTransactionId": "tx-life-1", "expiresDate": 1700000000000}
+
+    get_res = MagicMock()
+    get_res.status_code = 200
+    get_res.json.return_value = [{"user_id": "u-life", "tier": "lifetime", "status": "active"}]
+
+    mock_client = AsyncMock()
+    mock_client.get.return_value = get_res
+
+    with patch("app.services.account_service.http_pool.get_client", return_value=mock_client), \
+         patch("app.services.account_service.settings") as mock_settings, \
+         patch.object(account_service, "_verify_apple_jws", side_effect=[outer_payload, tx_payload]):
+        mock_settings.supabase_url = "https://example.supabase.co"
+        mock_settings.supabase_service_role_key = "sb_secret_test"
+
+        res = await account_service.handle_apple_webhook("dummy.outer.jws")
+        assert res["status"] == "processed"
+        assert mock_client.patch.await_count == 0
+
+
+@pytest.mark.asyncio
+async def test_google_rtdn_preserves_lifetime_tier():
+    import base64
+    import json
+    from unittest.mock import AsyncMock, MagicMock
+    from app.services.account_service import account_service
+
+    encoded = base64.b64encode(
+        json.dumps({"subscriptionNotification": {"purchaseToken": "tok-1", "notificationType": 7}}).encode("utf-8")
+    ).decode("utf-8")
+
+    get_res = MagicMock()
+    get_res.status_code = 200
+    get_res.json.return_value = [{"user_id": "u-glife", "tier": "lifetime", "status": "active"}]
+
+    mock_client = AsyncMock()
+    mock_client.get.return_value = get_res
+
+    with patch("app.services.account_service.http_pool.get_client", return_value=mock_client), \
+         patch("app.services.account_service.settings") as mock_settings:
+        mock_settings.supabase_url = "https://example.supabase.co"
+        mock_settings.supabase_service_role_key = "sb_secret_test"
+
+        res = await account_service.handle_google_rtdn({"message": {"data": encoded}})
+        assert res["status"] == "processed"
+        assert mock_client.patch.await_count == 0
+

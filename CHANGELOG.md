@@ -2,6 +2,12 @@
 
 All notable changes to this service will be documented in this file.
 
+## [v1.14.1] - 2026-12-07
+
+### Lifetime Entitlement Safeguards
+- **Pre-Redemption Tier Preservation**: Preserved existing active Founder and Lifetime entitlements during invitation code redemption so existing holders are never downgraded or consume a code slot.
+- **Webhook Downgrade Protection**: Extended App Store and Google Play subscription webhook guards to protect both Founder and Lifetime entitlements from expiration or revocation overrides.
+
 ## [v1.14.0] - 2026-12-07
 
 ### Account Deletion Token Revocation & Free-Trial Entitlement Tracking

@@ -451,6 +451,29 @@ class AccountService:
         headers = _get_supabase_headers()
         client = http_pool.get_client()
 
+        # Preserve existing active founder/lifetime entitlements without consuming a code slot
+        try:
+            existing_res = await client.get(
+                _get_supabase_rest_url(
+                    f"user_entitlements?user_id=eq.{user_id}&select=tier,status"
+                ),
+                headers=headers,
+            )
+            if existing_res.status_code == 200:
+                existing_rows = existing_res.json()
+                if isinstance(existing_rows, list) and existing_rows:
+                    existing_tier = existing_rows[0].get("tier")
+                    existing_status = existing_rows[0].get("status", "active")
+                    if existing_tier in ("founder", "lifetime") and existing_status in (
+                        "active",
+                        "trialing",
+                        "grace_period",
+                        "none",
+                    ):
+                        return await self.get_entitlement(user_id)
+        except Exception as e:
+            logger.warning(f"Pre-redemption entitlement check skipped for {user_id}: {e}")
+
         # 1. Try atomic Supabase RPC if installed
         rpc_url = _get_supabase_rest_url("rpc/redeem_founder_code_atomic")
         rpc_payload = {"p_code_hash": code_hash, "p_user_id": user_id}
@@ -524,11 +547,8 @@ class AccountService:
 
         # Check existing entitlement
         curr = await self.get_entitlement(user_id)
-        if curr.tier == "founder":
-            raise HTTPException(
-                status_code=status.HTTP_409_CONFLICT,
-                detail="This account has already redeemed a founder grant.",
-            )
+        if curr.tier in ("founder", "lifetime") and curr.is_pro:
+            return curr
 
         code_url = _get_supabase_rest_url(
             f"founder_redemption_codes?code_hash=eq.{code_hash}&select=*"
@@ -869,8 +889,8 @@ class AccountService:
                 user_id = ent["user_id"]
                 current_tier = ent.get("tier", "free")
 
-                # Never downgrade founder tier
-                if current_tier != "founder":
+                # Never downgrade founder or lifetime tier
+                if current_tier not in ("founder", "lifetime"):
                     new_status = ent.get("status", "active")
                     if notification_type in ("REFUND", "REVOKE"):
                         new_status = "revoked"
@@ -1117,7 +1137,7 @@ class AccountService:
                 user_id = ent["user_id"]
                 current_tier = ent.get("tier", "free")
 
-                if current_tier != "founder":
+                if current_tier not in ("founder", "lifetime"):
                     notif_type = sub_notif.get("notificationType") if sub_notif else None
                     new_status = ent.get("status", "active")
 
