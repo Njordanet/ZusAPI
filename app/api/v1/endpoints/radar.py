@@ -6,6 +6,13 @@ from app.services.doppler_service import doppler_service
 router = APIRouter()
 
 
+def _set_public_cache_headers(response: Response, max_age: int, s_maxage: int, swr: int = 60) -> None:
+    response.headers["Cache-Control"] = f"public, max-age={max_age}, s-maxage={s_maxage}, stale-while-revalidate={swr}"
+    cdn_header = f"public, max-age={s_maxage}, stale-while-revalidate={swr}"
+    response.headers["CDN-Cache-Control"] = cdn_header
+    response.headers["Cloudflare-CDN-Cache-Control"] = cdn_header
+
+
 @router.get(
     "/radar/manifest",
     response_model=RadarManifestResponse,
@@ -13,12 +20,14 @@ router = APIRouter()
 )
 async def get_radar_manifest(
     request: Request,
+    response: Response,
     lat: Optional[float] = Query(None, ge=-90.0, le=90.0, description="Optional latitude for instant point telemetry"),
     lon: Optional[float] = Query(None, ge=-180.0, le=180.0, description="Optional longitude for instant point telemetry"),
 ):
     base_url = str(request.base_url).rstrip("/")
     if request.headers.get("x-forwarded-proto") == "https" and base_url.startswith("http://"):
         base_url = "https://" + base_url[len("http://") :]
+    _set_public_cache_headers(response, max_age=60, s_maxage=90, swr=60)
     return await doppler_service.get_manifest(lat=lat, lon=lon, base_url=base_url)
 
 
@@ -28,10 +37,12 @@ async def get_radar_manifest(
     summary="Instant O(1) in-memory CONUS 1km Doppler point reflectivity & 60-min Marshall-Palmer nowcast",
 )
 async def get_radar_point(
+    response: Response,
     lat: float = Query(..., ge=-90.0, le=90.0, description="Latitude"),
     lon: float = Query(..., ge=-180.0, le=180.0, description="Longitude"),
     offset_minutes: int = Query(0, ge=-120, le=600, description="Frame offset minutes for time-aware radar probing"),
 ):
+    _set_public_cache_headers(response, max_age=60, s_maxage=90, swr=60)
     return await doppler_service.get_point_telemetry(lat=lat, lon=lon, offset_minutes=offset_minutes)
 
 
@@ -40,9 +51,11 @@ async def get_radar_point(
     summary="Single-request continuous 560x560 WebMercator regional radar images for all 14 frames (zero tile seams)",
 )
 async def get_radar_regional_pack(
+    response: Response,
     lat: float = Query(..., ge=-90.0, le=90.0, description="Center latitude"),
     lon: float = Query(..., ge=-180.0, le=180.0, description="Center longitude"),
 ):
+    _set_public_cache_headers(response, max_age=60, s_maxage=120, swr=60)
     return await doppler_service.get_regional_pack(lat=lat, lon=lon)
 
 
@@ -51,10 +64,12 @@ async def get_radar_regional_pack(
     summary="Single-request atomic bundle of all viewport Doppler tiles across all 14 timeline frames",
 )
 async def get_radar_viewport_pack(
+    response: Response,
     lat: float = Query(..., ge=-90.0, le=90.0, description="Center latitude"),
     lon: float = Query(..., ge=-180.0, le=180.0, description="Center longitude"),
     radius: int = Query(2, ge=1, le=3, description="Tile radius around center (2 = 5x5 grid)"),
 ):
+    _set_public_cache_headers(response, max_age=60, s_maxage=120, swr=60)
     return await doppler_service.get_viewport_tile_pack(lat=lat, lon=lon, z_levels=(7, 8), radius=radius)
 
 

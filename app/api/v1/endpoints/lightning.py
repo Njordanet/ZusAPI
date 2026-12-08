@@ -1,6 +1,6 @@
 from datetime import datetime, timezone
 from typing import List, Optional
-from fastapi import APIRouter, Query
+from fastapi import APIRouter, Query, Response
 from app.config import settings
 from app.models.weather import LightningStrike, LightningTelemetryResponse
 from app.services.weather_provider import weather_service
@@ -16,6 +16,7 @@ router = APIRouter()
     summary="Get localized convective instability (CAPE) & lightning threat level",
 )
 async def get_lightning(
+    response: Response,
     lat: float = Query(..., ge=-90.0, le=90.0),
     lon: float = Query(..., ge=-180.0, le=180.0),
     radius_km: float = Query(50.0, ge=1.0, le=500.0),
@@ -106,6 +107,9 @@ async def get_lightning(
     else:
         threat = "Calm"
 
+    response.headers["Cache-Control"] = "public, max-age=30, s-maxage=60, stale-while-revalidate=30"
+    response.headers["CDN-Cache-Control"] = "public, max-age=60, stale-while-revalidate=30"
+    response.headers["Cloudflare-CDN-Cache-Control"] = "public, max-age=60, stale-while-revalidate=30"
     return LightningTelemetryResponse(
         strikesCount24h=strikes_24h,
         nearestStrike=nearest_strike,

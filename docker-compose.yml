@@ -24,7 +24,7 @@ services:
       dockerfile: Dockerfile
     container_name: zus-api
     restart: always
-    mem_limit: 1200m
+    mem_limit: 10g
     depends_on:
       zus-db:
         condition: service_healthy
