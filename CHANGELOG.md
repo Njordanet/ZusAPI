@@ -2,6 +2,13 @@
 
 All notable changes to this service will be documented in this file.
 
+## [v1.14.2] - 2026-12-12
+
+### Live Radar Latency Compensation, Stale-Station Gating & Adaptive Precip Caching
+- **Live Radar Latency Compensation & Faster Polling**: Advected live radar reflectivity and 60-minute precipitation projections forward to wall-clock time to offset scan ingest latency, and shortened background radar metadata polling to 60 seconds with zero-cost skipping when scans are unchanged.
+- **Age-Aware Station Gating & Light-Rain Detection**: Tracked surface station observation age so stale dry airport reports (>15 min old) do not suppress incoming light radar precipitation on fresh or cached responses while keeping fresh dry-station clutter filtering intact.
+- **Adaptive Edge Caching During Active Weather**: Shortened edge and HTTP cache lifetimes on weather and point-radar responses whenever precipitation or nearby radar echoes are active (`s-maxage=30`) while preserving longer caching under dry skies (`s-maxage=90`).
+
 ## [v1.14.1] - 2026-12-07
 
 ### Lifetime Entitlement Safeguards

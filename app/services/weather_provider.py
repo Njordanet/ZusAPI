@@ -710,6 +710,37 @@ def _estimate_solar_uv(
     return round(min(13.0, clear_uv * atten), 1)
 
 
+def _is_fresh_dry_station(
+    station_composite: Optional[Dict[str, Any]],
+    extra_age_min: float = 0.0,
+    max_dist_km: float = 35.0,
+    max_age_min: float = 15.0,
+) -> bool:
+    if not station_composite:
+        return False
+    if (station_composite.get("closest_distance_km") or 99.0) > max_dist_km:
+        return False
+    if station_composite.get("wx_condition") is not None:
+        return False
+    obs_age = float(station_composite.get("closest_obs_age_min") or 0.0) + max(0.0, float(extra_age_min or 0.0))
+    return obs_age <= max_age_min
+
+
+def _min_current_doppler_dbz(
+    fresh_dry_station: bool,
+    nwp_precip_active: bool,
+    cloud_cover_low: Optional[float],
+    is_snow: bool = False,
+) -> float:
+    if is_snow:
+        return 14.0 if fresh_dry_station else 10.0
+    if fresh_dry_station:
+        if not nwp_precip_active or (cloud_cover_low is not None and cloud_cover_low < 35.0):
+            return 24.0
+        return 21.0
+    return 18.0
+
+
 def _reconcile_dry_radar_wmo(
     wmo_code: int,
     doppler_telemetry: Optional[RadarLocalTelemetry],
@@ -1238,6 +1269,7 @@ class WeatherProviderService:
         station_composite: Optional[Dict[str, Any]] = None,
         radar_zr_factor: float = 1.0,
         precip_type: Optional[str] = None,
+        station_extra_age_min: float = 0.0,
     ) -> NowcastSummary:
         minutely = raw_data.get("minutely_15", {})
         m15_times = minutely.get("time") or []
@@ -1289,10 +1321,11 @@ class WeatherProviderService:
             if (station_composite and (station_composite.get("wx_station_dist_km") or 99.0) <= 25.0)
             else 0.0
         )
-        station_checked_dry = bool(
-            station_composite
-            and (station_composite.get("closest_distance_km") or 99.0) <= 35.0
-            and station_composite.get("wx_condition") is None
+        station_checked_dry = _is_fresh_dry_station(
+            station_composite,
+            extra_age_min=station_extra_age_min,
+            max_dist_km=35.0,
+            max_age_min=15.0,
         )
 
         # Build 61 1-minute fused precipitation rates (0..60m) combining 1km Lagrangian Doppler + METAR + NWP
@@ -1487,10 +1520,9 @@ class WeatherProviderService:
             if (station_composite and station_composite.get("dewpoint_c") is not None)
             else (h0.dewPoint if (h0 and h0.dewPoint is not None) else (est_temp_now - 4.0))
         )
-        st_checked_now = bool(
-            station_composite and (station_composite.get("closest_distance_km") or 99.0) <= 35.0
-        )
         st_wet_now = bool(station_composite and station_composite.get("wx_condition") is not None)
+        st_fresh_dry = _is_fresh_dry_station(station_composite)
+        h0_cclow = float(h0.cloudCoverLow) if (h0 and h0.cloudCoverLow is not None) else None
         nwp_precip_now = bool(
             h0
             and (
@@ -1520,8 +1552,8 @@ class WeatherProviderService:
             dewpoint_c=est_dewp_now,
             station_wet=st_wet_now,
             radar_zr_factor=radar_zr_factor,
-            station_checked=st_checked_now,
-            cloud_cover_low=(float(h0.cloudCoverLow) if (h0 and h0.cloudCoverLow is not None) else None),
+            station_checked=(st_wet_now or st_fresh_dry),
+            cloud_cover_low=h0_cclow,
             nwp_precip_active=nwp_precip_now,
             precip_type=est_pt_now,
             cape_jkg=est_cape_now,
@@ -1555,14 +1587,16 @@ class WeatherProviderService:
         dewpoint_c = round(float(est_dewp_now), 1)
         comfort_label = classify_dewpoint_comfort(dewpoint_c)
 
-        min_curr_doppler_dbz = 24.0 if (st_checked_now and not st_wet_now) else 18.0
+        is_snow_fb = (est_pt_now == "snow") or bool(doppler_telemetry and doppler_telemetry.radarPrecipPhase == "snow") or (final_temp <= 0.5)
+        min_curr_doppler_dbz = _min_current_doppler_dbz(st_fresh_dry, nwp_precip_now, h0_cclow, is_snow=is_snow_fb)
+        min_curr_mmhr = 0.08 if is_snow_fb else 0.15
         if station_composite and station_composite.get("wx_condition") is not None:
             observed_cond = station_composite["wx_condition"]
             observed_wmo = int(station_composite.get("wx_wmo") or 61)
         elif (
             doppler_telemetry
             and doppler_telemetry.currentDbz >= min_curr_doppler_dbz
-            and doppler_telemetry.precipRateMmHr >= 0.15
+            and doppler_telemetry.precipRateMmHr >= min_curr_mmhr
         ):
             if final_temp <= 0.5:
                 observed_cond = WeatherCondition.SNOW
@@ -2262,8 +2296,23 @@ class WeatherProviderService:
 
         cur = response.current
         h0 = hourly_list[0] if hourly_list else None
-        st_checked = bool(cur.localStationName and (cur.localStationDistanceKm or 99.0) <= 35.0)
-        st_wet = bool(cur.localStationWx and parse_metar_wx(cur.localStationWx)[0] is not None)
+        cached_at = entry.get("cached_at")
+        cache_age_min = max(0.0, (now - cached_at).total_seconds() / 60.0) if cached_at else 0.0
+        st_comp = entry.get("station_composite")
+        st_wet = bool(
+            (st_comp and st_comp.get("wx_condition") is not None)
+            or (cur.localStationWx and parse_metar_wx(cur.localStationWx)[0] is not None)
+        )
+        if st_comp is not None:
+            st_fresh_dry = _is_fresh_dry_station(st_comp, extra_age_min=cache_age_min)
+        else:
+            st_fresh_dry = bool(
+                not st_wet
+                and cache_age_min <= 15.0
+                and cur.localStationName
+                and (cur.localStationDistanceKm or 99.0) <= 35.0
+            )
+        cur_cclow = float(cur.cloudCoverLow) if cur.cloudCoverLow is not None else None
         nwp_precip = bool(
             h0
             and (
@@ -2281,8 +2330,8 @@ class WeatherProviderService:
                 dewpoint_c=cur.dewPoint,
                 station_wet=st_wet,
                 radar_zr_factor=radar_zr,
-                station_checked=st_checked,
-                cloud_cover_low=(float(cur.cloudCoverLow) if cur.cloudCoverLow is not None else None),
+                station_checked=(st_wet or st_fresh_dry),
+                cloud_cover_low=cur_cclow,
                 nwp_precip_active=nwp_precip,
                 precip_type=cur.precipType,
                 cape_jkg=cur.capeJkg,
@@ -2301,7 +2350,6 @@ class WeatherProviderService:
             return response
 
         raw_m15 = entry.get("raw_m15")
-        st_comp = entry.get("station_composite")
         if raw_m15 is not None:
             fresh_nowcast = self._build_nowcast(
                 {"minutely_15": raw_m15},
@@ -2309,6 +2357,7 @@ class WeatherProviderService:
                 st_comp,
                 radar_zr_factor=radar_zr,
                 precip_type=cur.precipType,
+                station_extra_age_min=cache_age_min,
             )
         else:
             fresh_nowcast = response.nowcast
@@ -2337,13 +2386,20 @@ class WeatherProviderService:
             else (h0.wmoCode if h0 else 0)
         )
         eff_precip = float(cur_updates.get("precipIntensityMmHr", cur.precipIntensityMmHr or 0.0))
-        has_wet_st = bool(st_comp and st_comp.get("wx_condition") is not None)
+        has_wet_st = bool(st_wet)
+        is_snow_curr = (
+            (cur.precipType == "snow")
+            or bool(fresh_doppler and fresh_doppler.radarPrecipPhase == "snow")
+            or (cur.temperature <= 0.5)
+        )
+        min_curr_doppler_dbz = _min_current_doppler_dbz(st_fresh_dry, nwp_precip, cur_cclow, is_snow=is_snow_curr)
+        min_curr_mmhr = 0.08 if is_snow_curr else 0.15
         if (
             not has_wet_st
             and fresh_doppler
             and fresh_doppler.inConusGrid
-            and float(fresh_doppler.currentDbz or 0.0) >= 24.0
-            and float(fresh_doppler.precipRateMmHr or 0.0) >= 0.15
+            and float(fresh_doppler.currentDbz or 0.0) >= min_curr_doppler_dbz
+            and float(fresh_doppler.precipRateMmHr or 0.0) >= min_curr_mmhr
         ):
             if cur.temperature <= 0.5:
                 wet_wmo = 71
@@ -2861,10 +2917,8 @@ class WeatherProviderService:
                 if station_composite and station_composite.get("dewpoint_c") is not None
                 else float(current_raw.get("dew_point_2m") or current_raw.get("dew_point_2m_best_match") or (est_temp_now - 4.0))
             )
-            st_checked_now = bool(
-                station_composite and (station_composite.get("closest_distance_km") or 99.0) <= 35.0
-            )
             st_wet_now = bool(station_composite and station_composite.get("wx_condition") is not None)
+            st_fresh_dry = _is_fresh_dry_station(station_composite)
             est_cclow_now = (
                 float(cclow_hourly_arr[start_idx])
                 if (start_idx < len(cclow_hourly_arr) and cclow_hourly_arr[start_idx] is not None)
@@ -2910,7 +2964,7 @@ class WeatherProviderService:
                 dewpoint_c=est_dewp_now,
                 station_wet=st_wet_now,
                 radar_zr_factor=float(rls_meta.get("radar_zr_factor") or 1.0),
-                station_checked=st_checked_now,
+                station_checked=(st_wet_now or st_fresh_dry),
                 cloud_cover_low=est_cclow_now,
                 nwp_precip_active=nwp_precip_now,
                 precip_type=est_pt_now,
@@ -2980,12 +3034,15 @@ class WeatherProviderService:
                 in_conus
                 or (station_composite and (station_composite.get("closest_distance_km") or 99.0) <= 25.0)
             )
+            is_snow_now = (est_pt_now == "snow") or bool(doppler_telemetry and doppler_telemetry.radarPrecipPhase == "snow") or (est_temp_now <= 0.5)
+            min_curr_doppler_dbz = _min_current_doppler_dbz(st_fresh_dry, nwp_precip_now, est_cclow_now, is_snow=is_snow_now)
+            min_curr_mmhr = 0.08 if is_snow_now else 0.15
             ground_truth_precip_active = bool(
                 (station_composite and station_composite.get("wx_condition") is not None)
                 or (
                     doppler_telemetry
-                    and doppler_telemetry.currentDbz >= (24.0 if (st_checked_now and not st_wet_now) else 18.0)
-                    and doppler_telemetry.precipRateMmHr >= 0.15
+                    and doppler_telemetry.currentDbz >= min_curr_doppler_dbz
+                    and doppler_telemetry.precipRateMmHr >= min_curr_mmhr
                 )
             )
 
@@ -3505,7 +3562,9 @@ class WeatherProviderService:
                 # Assimilate live ground-truth METAR / 1km Doppler radar into hour 0
                 live_wet_override = False
                 if h_offset == 0:
-                    min_doppler_dbz = 24.0 if (st_checked_now and not st_wet_now) else 18.0
+                    is_snow_h0 = (final_h_temp <= 0.5) or (est_pt_now == "snow") or bool(doppler_telemetry and doppler_telemetry.radarPrecipPhase == "snow")
+                    min_doppler_dbz = _min_current_doppler_dbz(st_fresh_dry, nwp_precip_now, est_cclow_now, is_snow=is_snow_h0)
+                    min_doppler_mmhr = 0.08 if is_snow_h0 else 0.15
                     if station_composite and station_composite.get("wx_wmo"):
                         top_code = int(station_composite["wx_wmo"])
                         final_h_precip = max(final_h_precip, 85)
@@ -3514,7 +3573,7 @@ class WeatherProviderService:
                     elif (
                         doppler_telemetry
                         and doppler_telemetry.currentDbz >= min_doppler_dbz
-                        and doppler_telemetry.precipRateMmHr >= 0.15
+                        and doppler_telemetry.precipRateMmHr >= min_doppler_mmhr
                     ):
                         top_code = 65 if doppler_telemetry.currentDbz >= 35.0 else (61 if doppler_telemetry.currentDbz >= 20.0 else 51)
                         if final_h_temp <= 0.5:
@@ -3676,14 +3735,16 @@ class WeatherProviderService:
             dewp_delta_now = round(dewpoint_c - ens_dewp, 2)
             comfort_label = classify_dewpoint_comfort(dewpoint_c)
 
-            min_curr_doppler_dbz = 24.0 if (st_checked_now and not st_wet_now) else 18.0
+            is_snow_cur = (final_current_temp <= 0.5) or (est_pt_now == "snow") or bool(doppler_telemetry and doppler_telemetry.radarPrecipPhase == "snow")
+            min_curr_doppler_dbz = _min_current_doppler_dbz(st_fresh_dry, nwp_precip_now, est_cclow_now, is_snow=is_snow_cur)
+            min_curr_mmhr = 0.08 if is_snow_cur else 0.15
             if station_in_range and station_composite.get("wx_condition") is not None:
                 current_condition = station_composite["wx_condition"]
                 observed_wmo = int(station_composite.get("wx_wmo") or 61)
             elif (
                 doppler_telemetry
                 and doppler_telemetry.currentDbz >= min_curr_doppler_dbz
-                and doppler_telemetry.precipRateMmHr >= 0.15
+                and doppler_telemetry.precipRateMmHr >= min_curr_mmhr
             ):
                 if final_current_temp <= 0.5:
                     current_condition = WeatherCondition.SNOW

@@ -533,6 +533,7 @@ class HyperlocalStationService:
             "closest_station_id": closest["station_id"],
             "closest_station_name": f"{closest['station_id']} ({closest['name']})",
             "closest_distance_km": closest["dist_km"],
+            "closest_obs_age_min": round(float(closest.get("obs_age_min") or 0.0), 1),
             "wx_string": active_wx_station["wx_string"] if active_wx_station else closest.get("wx_string"),
             "wx_condition": active_wx_station["wx_condition"] if active_wx_station else None,
             "wx_wmo": active_wx_station["wx_wmo"] if active_wx_station else None,

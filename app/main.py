@@ -46,20 +46,21 @@ async def _background_doppler_loop():
                 except Exception as e:
                     print(f"⚠️ MRMS dual-pol ingestion loop warning: {e}")
             await doppler_service.refresh_dataset()
-            if cycle % 3 == 0:
+            if cycle % 6 == 0:
                 await doppler_service.backfill_offline_gaps(lookback_hours=24, max_batch=16)
+            # Phase 3: Spatial push notification evaluation & anti-spam dispatch (every 2 minutes)
+            if cycle % 2 == 0:
+                try:
+                    from app.services.push_worker import push_worker
+                    await push_worker.evaluate_and_dispatch()
+                except Exception as e:
+                    print(f"⚠️ Push notification worker loop warning: {e}")
             cycle += 1
-            # Phase 3: Spatial push notification evaluation & anti-spam dispatch
-            try:
-                from app.services.push_worker import push_worker
-                await push_worker.evaluate_and_dispatch()
-            except Exception as e:
-                print(f"⚠️ Push notification worker loop warning: {e}")
         except asyncio.CancelledError:
             break
         except Exception as e:
             print(f"⚠️ Doppler ingestion/backfill loop warning: {e}")
-        await asyncio.sleep(120)
+        await asyncio.sleep(60)
 
 
 async def _background_lightning_loop():

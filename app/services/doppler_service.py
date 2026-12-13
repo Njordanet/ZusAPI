@@ -1522,7 +1522,7 @@ class DopplerRadarService:
         if (
             not force
             and self._last_ingested_at
-            and (now - self._last_ingested_at).total_seconds() < 110
+            and (now - self._last_ingested_at).total_seconds() < 55
             and len(self._frames) >= 4
         ):
             return
@@ -1531,7 +1531,7 @@ class DopplerRadarService:
             if (
                 not force
                 and self._last_ingested_at
-                and (datetime.now(timezone.utc) - self._last_ingested_at).total_seconds() < 110
+                and (datetime.now(timezone.utc) - self._last_ingested_at).total_seconds() < 55
                 and len(self._frames) >= 4
             ):
                 return
@@ -1612,6 +1612,21 @@ class DopplerRadarService:
                     base_dt = base_dt.replace(minute=(base_dt.minute // 5) * 5, second=0, microsecond=0)
 
                 await dp_task
+
+                # Short-circuit when IEM's live frame timestamp has not advanced yet
+                live_prefix = "mrms" if use_mrms else "n0q"
+                live_frame_id = f"{live_prefix}_{base_dt:%Y%m%d%H%M}"
+                non_future_frames = [f for f in self._frames.values() if not f.is_future]
+                if (
+                    not force
+                    and len(self._frames) >= 10
+                    and non_future_frames
+                    and non_future_frames[-1].frame_id == live_frame_id
+                    and live_frame_id in self._frames
+                    and not self._frames[live_frame_id].is_future
+                ):
+                    self._last_ingested_at = datetime.now(timezone.utc)
+                    return
 
                 # Even-minute MRMS offsets mapped to canonical UI timeline slots (-45m..LIVE)
                 mrms_slots = [
@@ -2724,9 +2739,20 @@ class DopplerRadarService:
                     if (self._hrrr_trend_fields and s in self._hrrr_trend_fields)
                     else 0.0
                 )
+            if 5 in self._cum_drow_fields and 5 in self._cum_dcol_fields:
+                step_cum_dr[5] = self._sample_field_at_pt(self._cum_drow_fields[5], f_row, f_col, self.GRID_H, self.GRID_W)
+                step_cum_dc[5] = self._sample_field_at_pt(self._cum_dcol_fields[5], f_row, f_col, self.GRID_H, self.GRID_W)
+            else:
+                step_cum_dr[5] = 2.0 * step_cum_dr[4] - step_cum_dr[3]
+                step_cum_dc[5] = 2.0 * step_cum_dc[4] - step_cum_dc[3]
+            step_trend[5] = (
+                self._sample_field_at_pt(self._hrrr_trend_fields[5], f_row, f_col, self.GRID_H, self.GRID_W)
+                if (self._hrrr_trend_fields and 5 in self._hrrr_trend_fields)
+                else step_trend[4]
+            )
         else:
             drow_15m, dcol_15m = self._estimate_regional_motion_15m(row, col)
-            for s in range(1, 5):
+            for s in range(1, 6):
                 step_cum_dr[s] = float(drow_15m * s)
                 step_cum_dc[s] = float(dcol_15m * s)
                 step_trend[s] = 0.0
@@ -2988,16 +3014,22 @@ class DopplerRadarService:
         grid = live_frame.grid
         ref_grid = ref_frame.grid if (ref_frame and ref_frame is not live_frame) else None
 
-        # Vectorized 61-step coordinate construction (t_min = 0..60; t=0 is exact current point)
-        leads_61 = np.arange(61, dtype=np.int32)
-        step_flt_61 = leads_61.astype(np.float64) / 15.0
-        s0_61 = np.floor(step_flt_61).astype(np.int32)
-        s1_61 = np.minimum(4, s0_61 + 1)
-        frac_61 = step_flt_61 - s0_61
+        # Compensate for MRMS scan ingest latency by advecting live_frame forward to wall-clock now
+        live_dt = live_frame.dt if live_frame.dt.tzinfo else live_frame.dt.replace(tzinfo=timezone.utc)
+        raw_lag_min = (datetime.now(timezone.utc) - live_dt).total_seconds() / 60.0
+        lag_min = min(15.0, raw_lag_min) if 0.05 < raw_lag_min <= 25.0 else 0.0
 
-        arr_dr = np.array([step_cum_dr[s] for s in range(5)], dtype=np.float64)
-        arr_dc = np.array([step_cum_dc[s] for s in range(5)], dtype=np.float64)
-        arr_tr = np.array([step_trend[s] for s in range(5)], dtype=np.float64)
+        # Vectorized 61-step coordinate construction (t_min = 0..60; shifted by lag_min into +75m)
+        leads_61 = np.arange(61, dtype=np.int32)
+        eval_min_61 = leads_61.astype(np.float64) + lag_min
+        step_flt_61 = eval_min_61 / 15.0
+        s0_61 = np.minimum(4, np.floor(step_flt_61).astype(np.int32))
+        s1_61 = np.minimum(5, s0_61 + 1)
+        frac_61 = np.clip(step_flt_61 - s0_61, 0.0, 1.0)
+
+        arr_dr = np.array([step_cum_dr[s] for s in range(6)], dtype=np.float64)
+        arr_dc = np.array([step_cum_dc[s] for s in range(6)], dtype=np.float64)
+        arr_tr = np.array([step_trend[s] for s in range(6)], dtype=np.float64)
 
         dr_t_61 = (1.0 - frac_61) * arr_dr[s0_61] + frac_61 * arr_dr[s1_61]
         dc_t_61 = (1.0 - frac_61) * arr_dc[s0_61] + frac_61 * arr_dc[s1_61]
@@ -3031,10 +3063,12 @@ class DopplerRadarService:
         raw_curr_mmhr = _mmhr_from_dbz(eff_curr_dbz, precip_type=resolved_phase, temp_c=temp_c, cape_jkg=cape_jkg)
         current_mmhr = round(raw_curr_mmhr * (virga_factor if current_dbz < 26.0 else max(0.75, virga_factor)), 2)
 
+        adv_row = int(round(float(up_r_61[0]))) if (0.0 <= up_r_61[0] < self.GRID_H) else row
+        adv_col = int(round(float(up_c_61[0]))) if (0.0 <= up_c_61[0] < self.GRID_W) else col
         max_dbz_nearby, coverage_pct, nearest_km, nearest_compass = self._compute_regional_box_stats(
             grid,
-            row,
-            col,
+            adv_row,
+            adv_col,
             cos_lat,
             dry_ground_truth_gate=dry_ground_truth_gate,
             is_snow_v3=is_snow_v3,
@@ -3094,7 +3128,8 @@ class DopplerRadarService:
                     rate_per_min = max(-0.45, min(max_pos_rate, (live_dbz - prev_dbz) / ref_dt_mins))
                     trend_samples.append(rate_per_min * 10.0)
                     tau = 20.0
-                    delta_dbz = rate_per_min * tau * (1.0 - math.exp(-t_min / tau))
+                    eval_t = float(eval_min_61[t_min])
+                    delta_dbz = rate_per_min * tau * (1.0 - math.exp(-eval_t / tau))
                     proj_dbz = max(0.0, min(65.0, live_dbz + delta_dbz))
 
                 dist_km = math.hypot(-dr_t_61[t_min] * 1.11, dc_t_61[t_min] * 1.11 * cos_lat)

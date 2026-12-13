@@ -107,6 +107,25 @@ def _apply_weather_transforms(
     return data
 
 
+def _has_active_or_nearby_precip(resp: WeatherResponse) -> bool:
+    cur = resp.current
+    if (cur.precipIntensityMmHr or 0.0) >= 0.05 or (cur.observedWeatherCode or 0) >= 51 or (cur.lightningStrikes1h or 0) > 0:
+        return True
+    dt = resp.dopplerTelemetry
+    if dt is not None:
+        if (
+            float(dt.currentDbz or 0.0) >= 12.0
+            or float(dt.precipRateMmHr or 0.0) >= 0.05
+            or (dt.nearestEchoKm is not None and float(dt.nearestEchoKm) <= 35.0)
+            or any(float(r or 0.0) >= 0.08 for r in (dt.minuteByMinuteRates or []))
+        ):
+            return True
+    nc = resp.nowcast
+    if nc is not None and any(float(p.precipIntensityMmHr or 0.0) >= 0.08 for p in (nc.points or [])):
+        return True
+    return False
+
+
 @router.get(
     "/weather",
     response_model=WeatherResponse,
@@ -124,9 +143,14 @@ async def get_weather(
     try:
         data = await weather_service.get_forecast(latitude=lat, longitude=lon, city_name=city)
         result = _apply_weather_transforms(data, units=units, exclude=exclude, hours=hours)
-        response.headers["Cache-Control"] = "public, max-age=120, s-maxage=300, stale-while-revalidate=120"
-        response.headers["CDN-Cache-Control"] = "public, max-age=300, stale-while-revalidate=120"
-        response.headers["Cloudflare-CDN-Cache-Control"] = "public, max-age=300, stale-while-revalidate=120"
+        if _has_active_or_nearby_precip(result):
+            response.headers["Cache-Control"] = "public, max-age=0, s-maxage=30, stale-while-revalidate=15"
+            cdn_val = "public, max-age=30, stale-while-revalidate=15"
+        else:
+            response.headers["Cache-Control"] = "public, max-age=30, s-maxage=90, stale-while-revalidate=30"
+            cdn_val = "public, max-age=90, stale-while-revalidate=30"
+        response.headers["CDN-Cache-Control"] = cdn_val
+        response.headers["Cloudflare-CDN-Cache-Control"] = cdn_val
         return result
     except Exception as e:
         raise HTTPException(status_code=502, detail=f"Failed to fetch meteorological data: {str(e)}")
