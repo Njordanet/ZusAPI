@@ -40,7 +40,7 @@ async def get_radar_point(
     response: Response,
     lat: float = Query(..., ge=-90.0, le=90.0, description="Latitude"),
     lon: float = Query(..., ge=-180.0, le=180.0, description="Longitude"),
-    offset_minutes: int = Query(0, ge=-120, le=600, description="Frame offset minutes for time-aware radar probing"),
+    offset_minutes: int = Query(0, ge=-120, le=720, description="Frame offset minutes for time-aware radar probing"),
 ):
     _set_public_cache_headers(response, max_age=15, s_maxage=30, swr=15)
     return await doppler_service.get_point_telemetry(lat=lat, lon=lon, offset_minutes=offset_minutes)

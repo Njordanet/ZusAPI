@@ -72,6 +72,8 @@ class Settings(BaseSettings):
     glm_enabled: bool = True
     satellite_cloud_enabled: bool = True
     mrms_dualpol_enabled: bool = True
+    radar_hrrr_surface_gate: bool = True      # Kill-switch: gate future HRRR radar by surface PRATE to remove virga
+    radar_precip_phase_colors: bool = True    # Kill-switch: 8-bit indexed Rain/Mix/Snow radar palette vs classic intensity
     benchmark_panel_enabled: bool = True
     snowfall_enabled: bool = True  # Regional snowfall forecast maps for winter alerts
     snowfall_max_hours: int = 72

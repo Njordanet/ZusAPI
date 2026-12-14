@@ -32,6 +32,13 @@ from app.models.weather import (
 )
 from app.services.dataset_service import dataset_service
 from app.services.db import db_manager
+from app.services.hrrr_surface_service import (
+    PHASE_MIX,
+    PHASE_RAIN,
+    PHASE_SNOW,
+    gate_hrrr_1km_with_prate,
+    hrrr_surface_service,
+)
 from app.services.http_client import http_pool
 from app.services.mrms_dualpol_service import _trim_process_heap, mrms_dualpol_service
 
@@ -92,6 +99,115 @@ def _encode_palette_png_bytes(arr_u8: np.ndarray, optimize: bool = False) -> byt
     img = Image.frombytes("P", (w, h), contig.tobytes())
     img.putpalette(ZUS_PALETTE_RGB)
     img.info["transparency"] = ZUS_PALETTE_ALPHA
+    buf = io.BytesIO()
+    img.save(buf, format="PNG", optimize=optimize)
+    return buf.getvalue()
+
+
+def _build_zus_phase_palette() -> Tuple[List[int], bytes, np.ndarray]:
+    """
+    256-slot 8-bit Indexed Rain / Snow / Mix palette + (3, 256) uint8 lookup table:
+      - Slot 0: transparent
+      - Slots 1..85:   Rain (emerald -> green -> gold -> orange -> crimson -> magenta)
+      - Slots 86..170: Snow (pale ice-cyan -> sky -> arctic blue -> deep cobalt)
+      - Slots 171..255: Wintry Mix / Sleet / Ice (blush pink -> rose -> orchid)
+    """
+    rgb: List[int] = [0] * (256 * 3)
+    alpha = bytearray(256)
+    lut = np.zeros((3, 256), dtype=np.uint8)
+
+    def _fill_ramp(
+        phase_id: int,
+        slot_base: int,
+        slot_count: int,
+        raw_max: int,
+        stops: List[Tuple[int, int, int, int, int]],
+    ) -> None:
+        raw_min = 82
+        last_slot = slot_base + slot_count - 1
+        # Map raw reflectivity index (82..raw_max) -> palette slots (slot_base..last_slot)
+        for raw_idx in range(raw_min, 256):
+            frac = min(1.0, max(0.0, (raw_idx - raw_min) / max(1, raw_max - raw_min)))
+            lut[phase_id, raw_idx] = slot_base + int(round(frac * (slot_count - 1)))
+
+        # Interpolate RGBA stops directly across palette slots
+        for i in range(len(stops) - 1):
+            r0_idx, r0, g0, b0, a0 = stops[i]
+            r1_idx, r1, g1, b1, a1 = stops[i + 1]
+            s0 = slot_base + int(round(min(1.0, max(0.0, (r0_idx - raw_min) / max(1, raw_max - raw_min))) * (slot_count - 1)))
+            s1 = slot_base + int(round(min(1.0, max(0.0, (r1_idx - raw_min) / max(1, raw_max - raw_min))) * (slot_count - 1)))
+            span = max(1, s1 - s0)
+            for s in range(s0, min(last_slot + 1, s1 + 1)):
+                t = (s - s0) / span
+                rgb[s * 3 + 0] = int(round(r0 + (r1 - r0) * t))
+                rgb[s * 3 + 1] = int(round(g0 + (g1 - g0) * t))
+                rgb[s * 3 + 2] = int(round(b0 + (b1 - b0) * t))
+                alpha[s] = int(round(a0 + (a1 - a0) * t))
+
+    _fill_ramp(
+        PHASE_RAIN,
+        1,
+        85,
+        200,
+        [
+            (82, 52, 211, 153, 0),
+            (86, 52, 211, 153, 64),
+            (96, 34, 197, 94, 185),
+            (114, 22, 163, 74, 218),
+            (130, 250, 204, 21, 240),
+            (146, 249, 115, 22, 250),
+            (160, 239, 68, 68, 255),
+            (180, 232, 121, 249, 255),
+            (200, 245, 208, 254, 255),
+        ],
+    )
+    _fill_ramp(
+        PHASE_SNOW,
+        86,
+        85,
+        170,
+        [
+            (82, 186, 230, 253, 0),
+            (86, 186, 230, 253, 72),
+            (96, 125, 211, 252, 192),
+            (110, 96, 182, 255, 224),
+            (126, 37, 99, 235, 240),
+            (144, 29, 78, 216, 250),
+            (170, 67, 56, 202, 255),
+        ],
+    )
+    _fill_ramp(
+        PHASE_MIX,
+        171,
+        85,
+        170,
+        [
+            (82, 249, 168, 212, 0),
+            (86, 249, 168, 212, 70),
+            (96, 244, 114, 182, 190),
+            (114, 236, 72, 153, 224),
+            (132, 192, 38, 211, 242),
+            (150, 168, 85, 247, 252),
+            (170, 217, 70, 239, 255),
+        ],
+    )
+
+    return rgb, bytes(alpha), lut
+
+
+ZUS_PHASE_PALETTE_RGB, ZUS_PHASE_PALETTE_ALPHA, _PHASE_INDEX_LUT = _build_zus_phase_palette()
+
+
+def _encode_phase_palette_png_bytes(
+    arr_u8: np.ndarray, phase_u8: np.ndarray, optimize: bool = False
+) -> bytes:
+    """Encodes reflectivity + phase grids into a single 8-bit Rain/Snow/Mix indexed PNG."""
+    ph = np.clip(np.asarray(phase_u8, dtype=np.uint8), 0, 2)
+    mapped = np.ascontiguousarray(_PHASE_INDEX_LUT[ph, np.asarray(arr_u8, dtype=np.uint8)], dtype=np.uint8)
+    h, w = mapped.shape[:2]
+    img = Image.frombytes("P", (w, h), mapped.tobytes())
+    img.putpalette(ZUS_PHASE_PALETTE_RGB)
+    img.info["transparency"] = ZUS_PHASE_PALETTE_ALPHA
     buf = io.BytesIO()
     img.save(buf, format="PNG", optimize=optimize)
     return buf.getvalue()
@@ -249,6 +365,7 @@ class DopplerGridFrame:
         "echo_coverage_pct",
         "storm_cells_count",
         "raw_bytes",
+        "phase_grid",
     )
 
     def __init__(
@@ -264,6 +381,7 @@ class DopplerGridFrame:
         advect_dcol: int = 0,
         decay_indices: int = 0,
         is_prebaked: bool = False,
+        phase_grid: Optional[np.ndarray] = None,
     ):
         self.frame_id = frame_id
         self.dt = dt
@@ -277,6 +395,7 @@ class DopplerGridFrame:
         self.advect_dcol = int(advect_dcol)
         self.decay_indices = int(decay_indices)
         self.raw_bytes = raw_bytes
+        self.phase_grid = phase_grid
 
         # Compute summary stats on decimated slice for speed (<1ms)
         sample = grid[::4, ::4]
@@ -322,8 +441,9 @@ class DopplerRadarService:
         self._cum_drow_fields: Dict[int, np.ndarray] = {}         # fut_mult (1..8) -> shape (110, 245) float32
         self._cum_dcol_fields: Dict[int, np.ndarray] = {}         # fut_mult (1..8) -> shape (110, 245) float32
         self._hrrr_trend_fields: Dict[int, np.ndarray] = {}       # fut_mult (1..8) -> shape (110, 245) float32
-        self._hrrr_1km_cache: Dict[str, np.ndarray] = {}          # "{init_tag}:{lead}" -> (2700, 6100) uint8
+        self._hrrr_1km_cache: Dict[str, np.ndarray] = {}          # "{init_tag}:{lead}:{gate_tag}" -> (2700, 6100) uint8
         self._hrrr_flow_raw_cache: Dict[str, np.ndarray] = {}     # "{init_tag}:{lead}" -> (1340, 3050) uint8
+        self._hrrr_phase_4km_cache: Dict[str, np.ndarray] = {}    # "{init_tag}:{lead}" -> (675, 1525) uint8
         self._hrrr_active_init_tag: str = ""
         self._cone_kernel_cache: Dict[float, Tuple[np.ndarray, np.ndarray, np.ndarray]] = {}
         self._pack_executor: ThreadPoolExecutor = ThreadPoolExecutor(max_workers=4)
@@ -365,7 +485,7 @@ class DopplerRadarService:
     def _prune_disk_archive(self, max_age_hours: int = 24) -> None:
         try:
             cutoff_ts = datetime.now(timezone.utc).timestamp() - (max_age_hours * 3600)
-            for pattern in ("mrms_*.png", "n0q_*.png", "hrrr_*.png"):
+            for pattern in ("mrms_*.png", "n0q_*.png", "hrrr_*.png", "hrrr_*.npz"):
                 for p in self.archive_dir.glob(pattern):
                     if p.stat().st_mtime < cutoff_ts:
                         p.unlink(missing_ok=True)
@@ -1790,9 +1910,15 @@ class DopplerRadarService:
                 if not new_past_frames:
                     return
 
+                # Ensure Dual-Pol surface phase grid refresh has landed before building live phase mask
+                try:
+                    await dp_task
+                except Exception:
+                    pass
+
                 live_frame = new_past_frames[-1]
 
-                # Fetch NOAA HRRR Subhourly Forecast Reflectivity grids out to +10h (+600m)
+                # Fetch NOAA HRRR Subhourly Forecast Reflectivity + Surface PRATE/Phase out to +12h (+720m)
                 future_steps = [
                     (15, "+15m"),
                     (30, "+30m"),
@@ -1816,10 +1942,16 @@ class DopplerRadarService:
                     (540, "+9h"),
                     (570, "+9h 30m"),
                     (600, "+10h"),
+                    (630, "+10h 30m"),
+                    (660, "+11h"),
+                    (690, "+11h 30m"),
+                    (720, "+12h"),
                 ]
                 needed_hrrr_offs = [0] + [m for m, _ in future_steps if m >= 30]
                 hrrr_grids: Dict[int, np.ndarray] = {}
                 hrrr_1km_map: Dict[int, np.ndarray] = {}
+                hrrr_phase_map: Dict[int, np.ndarray] = {}
+                gate_tag = f"g{int(settings.radar_hrrr_surface_gate)}"
                 try:
                     hrrr_base = "https://mesonet.agron.iastate.edu/data/gis/images/4326/hrrr"
                     h_meta_resp = await client.get(f"{hrrr_base}/refd_0000.json", timeout=15.0)
@@ -1837,6 +1969,7 @@ class DopplerRadarService:
                             if init_tag != self._hrrr_active_init_tag:
                                 self._hrrr_1km_cache.clear()
                                 self._hrrr_flow_raw_cache.clear()
+                                self._hrrr_phase_4km_cache.clear()
                                 self._hrrr_active_init_tag = init_tag
 
                             sem = asyncio.Semaphore(6)
@@ -1845,18 +1978,43 @@ class DopplerRadarService:
                                 lead = lead0 + h_off
                                 if lead > 1080:
                                     return
-                                ck_1km = f"{init_tag}:{lead}"
+                                ck_1km = f"{init_tag}:{lead}:{gate_tag}"
+                                ck_ph = f"{init_tag}:{lead}"
                                 h_file = self.archive_dir / f"hrrr_{init_tag}_{lead:04d}.png"
                                 arr2k: Optional[np.ndarray] = None
 
-                                if h_off in (0, 30, 60, 90, 120) and ck_1km in self._hrrr_flow_raw_cache:
-                                    arr2k = self._hrrr_flow_raw_cache[ck_1km]
+                                # Fetch surface PRATE + Rain/Snow/Mix phase when gating or phase colors enabled
+                                sfc_prate: Optional[np.ndarray] = None
+                                sfc_phase: Optional[np.ndarray] = self._hrrr_phase_4km_cache.get(ck_ph)
+                                need_sfc = (
+                                    (settings.radar_hrrr_surface_gate and h_off >= 30 and ck_1km not in self._hrrr_1km_cache)
+                                    or (settings.radar_precip_phase_colors and sfc_phase is None)
+                                )
+                                if need_sfc:
+                                    async with sem:
+                                        sfc_res = await hrrr_surface_service.fetch_surface_4km(
+                                            client, h_init_dt, lead, self.archive_dir
+                                        )
+                                    if sfc_res is not None:
+                                        sfc_prate, sfc_phase = sfc_res
+                                        self._hrrr_phase_4km_cache[ck_ph] = sfc_phase
+
+                                if sfc_phase is not None:
+                                    hrrr_phase_map[h_off] = sfc_phase
+
+                                if h_off in (0, 30, 60, 90, 120) and ck_ph in self._hrrr_flow_raw_cache:
+                                    arr2k = self._hrrr_flow_raw_cache[ck_ph]
                                     hrrr_grids[h_off] = arr2k
                                     if h_off >= 30 and ck_1km not in self._hrrr_1km_cache:
                                         async with decode_sem:
-                                            self._hrrr_1km_cache[ck_1km] = await asyncio.to_thread(
+                                            raw_1km = await asyncio.to_thread(
                                                 self._decode_hrrr_to_1km_grid, arr2k
                                             )
+                                            if settings.radar_hrrr_surface_gate and sfc_prate is not None and sfc_phase is not None:
+                                                raw_1km = await asyncio.to_thread(
+                                                    gate_hrrr_1km_with_prate, raw_1km, sfc_prate, sfc_phase
+                                                )
+                                            self._hrrr_1km_cache[ck_1km] = raw_1km
                                 else:
                                     need_decode = (h_off <= 120) or (ck_1km not in self._hrrr_1km_cache)
                                     h_bytes: Optional[bytes] = None
@@ -1877,19 +2035,32 @@ class DopplerRadarService:
                                     if h_bytes is not None:
                                         arr2k = await asyncio.to_thread(self._decode_png_u8_sync, h_bytes)
                                         if h_off in (0, 30, 60, 90, 120):
-                                            self._hrrr_flow_raw_cache[ck_1km] = arr2k
+                                            self._hrrr_flow_raw_cache[ck_ph] = arr2k
                                             hrrr_grids[h_off] = arr2k
                                         if h_off >= 30 and ck_1km not in self._hrrr_1km_cache:
                                             async with decode_sem:
-                                                self._hrrr_1km_cache[ck_1km] = await asyncio.to_thread(
+                                                raw_1km = await asyncio.to_thread(
                                                     self._decode_hrrr_to_1km_grid, arr2k
                                                 )
+                                                if settings.radar_hrrr_surface_gate and sfc_prate is not None and sfc_phase is not None:
+                                                    raw_1km = await asyncio.to_thread(
+                                                        gate_hrrr_1km_with_prate, raw_1km, sfc_prate, sfc_phase
+                                                    )
+                                                self._hrrr_1km_cache[ck_1km] = raw_1km
                                 if h_off >= 30 and ck_1km in self._hrrr_1km_cache:
                                     hrrr_1km_map[h_off] = self._hrrr_1km_cache[ck_1km]
 
                             await asyncio.gather(*(_load_hrrr_offset(o) for o in needed_hrrr_offs))
                 except Exception as e:
-                    print(f"⚠️ HRRR 10h reflectivity guidance fetch warning: {e}")
+                    print(f"⚠️ HRRR 12h reflectivity guidance fetch warning: {e}")
+
+                live_phase_4km: Optional[np.ndarray] = None
+                if settings.radar_precip_phase_colors:
+                    live_phase_4km = await asyncio.to_thread(
+                        self._build_live_phase_4km_sync, hrrr_phase_map.get(0)
+                    )
+                    for pf in new_past_frames:
+                        pf.phase_grid = live_phase_4km
 
                 # Compute mesoscale storm motion field + 16-step RK2 curved backward trajectories
                 if len(new_past_frames) >= 2:
@@ -1920,13 +2091,16 @@ class DopplerRadarService:
                     self._cum_dcol_fields = cum_dc
                     self._hrrr_trend_fields = hrrr_trends
 
-                # 3. Synthesize 10-Hour (+15m .. +10h) Seamless MRMS Optical-Flow -> HRRR Forecast Radar Cube
+                # 3. Synthesize 12-Hour (+15m .. +12h) Seamless MRMS Optical-Flow -> Surface-Gated HRRR Forecast Radar Cube
                 blend_weights = {15: 0.0, 30: 0.22, 45: 0.45, 60: 0.70, 90: 0.88}
                 future_frames: List[DopplerGridFrame] = []
                 for fut_min, fut_label in future_steps:
                     fut_dt = live_frame.dt + timedelta(minutes=fut_min)
                     fut_id = f"nowcast_{fut_dt:%Y%m%d%H%M}"
                     h_grid_1k = hrrr_1km_map.get(fut_min)
+                    fut_phase = hrrr_phase_map.get(fut_min) if fut_min >= 30 else None
+                    if fut_phase is None:
+                        fut_phase = live_phase_4km
 
                     if fut_min == 15:
                         # Pure live MRMS sub-pixel RK2 optical-flow nowcast
@@ -1942,6 +2116,7 @@ class DopplerRadarService:
                             advect_dcol=self._global_motion_dcol_15m,
                             decay_indices=1,
                             is_prebaked=False,
+                            phase_grid=live_phase_4km,
                         )
                     elif fut_min in blend_weights:
                         w_h = blend_weights[fut_min]
@@ -1965,9 +2140,10 @@ class DopplerRadarService:
                             advect_dcol=0,
                             decay_indices=0,
                             is_prebaked=True,
+                            phase_grid=fut_phase,
                         )
                     elif h_grid_1k is not None:
-                        # +2h .. +10h: Pure 1km upsampled NOAA HRRR physics-simulated radar
+                        # +2h .. +12h: Pure 1km upsampled surface-gated NOAA HRRR radar
                         fut_obj = DopplerGridFrame(
                             frame_id=fut_id,
                             dt=fut_dt,
@@ -1980,6 +2156,7 @@ class DopplerRadarService:
                             advect_dcol=0,
                             decay_indices=0,
                             is_prebaked=True,
+                            phase_grid=fut_phase,
                         )
                     else:
                         # Graceful advection fallback if HRRR lead unavailable
@@ -1996,6 +2173,7 @@ class DopplerRadarService:
                             advect_dcol=self._global_motion_dcol_15m * step_mult,
                             decay_indices=min(8, step_mult),
                             is_prebaked=False,
+                            phase_grid=live_phase_4km,
                         )
                     future_frames.append(fut_obj)
 
@@ -2250,6 +2428,41 @@ class DopplerRadarService:
             return None
         return out
 
+    @staticmethod
+    def _build_live_phase_4km_sync(
+        hrrr_phase_lead0: Optional[np.ndarray],
+    ) -> Optional[np.ndarray]:
+        """Builds a 4km (675x1525) Rain/Snow/Mix phase mask from Dual-Pol + HRRR lead0 fallback."""
+        dp = getattr(mrms_dualpol_service, "_grid", None)
+        if dp is None and hrrr_phase_lead0 is None:
+            return None
+        phase = (
+            hrrr_phase_lead0.copy()
+            if hrrr_phase_lead0 is not None
+            else np.zeros((675, 1525), dtype=np.uint8)
+        )
+        if dp is not None and dp.shape == (1350, 3050):
+            dp4 = dp[::2, ::2]
+            phase = np.where(dp4 == 3, PHASE_SNOW, np.where(dp4 > 0, PHASE_RAIN, phase)).astype(np.uint8)
+            if hrrr_phase_lead0 is not None:
+                # MRMS PrecipFlag lacks an explicit sleet/mix code; preserve HRRR surface mix/ice zones
+                phase = np.where(hrrr_phase_lead0 == PHASE_MIX, PHASE_MIX, phase).astype(np.uint8)
+        return phase
+
+    @staticmethod
+    def _sample_phase_4km(
+        phase_grid: np.ndarray,
+        rows: np.ndarray,
+        cols: np.ndarray,
+    ) -> np.ndarray:
+        """Nearest-neighbor samples a 4km (675x1525) phase grid at 1km row/col coordinates."""
+        ph_h, ph_w = phase_grid.shape
+        pr = np.clip(np.round(rows * 0.25).astype(np.int32), 0, ph_h - 1)
+        pc = np.clip(np.round(cols * 0.25).astype(np.int32), 0, ph_w - 1)
+        if pr.ndim == 1 and pc.ndim == 1:
+            return phase_grid[pr[:, None], pc[None, :]]
+        return phase_grid[pr, pc]
+
     def _slice_conus_tile_sync(
         self,
         grid: np.ndarray,
@@ -2260,6 +2473,7 @@ class DopplerRadarService:
         advect_dcol: int = 0,
         decay_indices: int = 0,
         fut_mult: float = 0.0,
+        phase_grid: Optional[np.ndarray] = None,
     ) -> bytes:
         """
         Slices a 256x256 WebMercator tile from the 2700x6100 uint8 MRMS master grid
@@ -2276,6 +2490,8 @@ class DopplerRadarService:
         base_cols = (lons - self.LON_MIN) / self.STEP_DEG - 0.5
         base_rows = (self.LAT_MAX - lats) / self.STEP_DEG - 0.5
 
+        ph_rows: np.ndarray
+        ph_cols: np.ndarray
         step_idx = max(1, min(8, int(round(fut_mult)))) if (0.0 < fut_mult <= (8.5 if settings.zus_accuracy_v2 else 1e9)) else 0
         if (
             step_idx > 0
@@ -2312,6 +2528,7 @@ class DopplerRadarService:
 
             rows_2d = base_rows[:, None] - drow_2d
             cols_2d = base_cols[None, :] - dcol_2d
+            ph_rows, ph_cols = rows_2d, cols_2d
             valid_mask = (
                 (rows_2d >= 0.0)
                 & (rows_2d <= self.GRID_H - 1)
@@ -2342,6 +2559,7 @@ class DopplerRadarService:
         else:
             f_rows = base_rows - float(advect_drow)
             f_cols = base_cols - float(advect_dcol)
+            ph_rows, ph_cols = f_rows, f_cols
             valid_r = (f_rows >= 0.0) & (f_rows <= self.GRID_H - 1)
             valid_c = (f_cols >= 0.0) & (f_cols <= self.GRID_W - 1)
             if not np.any(valid_r) or not np.any(valid_c):
@@ -2361,6 +2579,10 @@ class DopplerRadarService:
 
         if int(tile.max()) < 86:
             return EMPTY_TILE_PNG
+
+        if settings.radar_precip_phase_colors and phase_grid is not None:
+            ph_sub = self._sample_phase_4km(phase_grid, ph_rows, ph_cols)
+            return _encode_phase_palette_png_bytes(tile, ph_sub, optimize=False)
 
         return _encode_palette_png_bytes(tile, optimize=False)
 
@@ -2417,7 +2639,7 @@ class DopplerRadarService:
                 frame = live_candidates[-1] if live_candidates else list(self._frames.values())[-1]
                 frame_id = frame.frame_id
 
-        cache_key = f"{frame_id}:{z}:{x}:{y}"
+        cache_key = f"p{int(settings.radar_precip_phase_colors)}:{frame_id}:{z}:{x}:{y}"
         if cache_key in self._tile_cache:
             self._tile_cache.move_to_end(cache_key)
             return self._tile_cache[cache_key]
@@ -2456,6 +2678,7 @@ class DopplerRadarService:
                     frame.advect_dcol,
                     frame.decay_indices,
                     fut_mult,
+                    frame.phase_grid,
                 )
             elif self._rainviewer_frames and z <= 7:
                 # Global fallback outside CONUS (RainViewer supports z <= 7; z >= 8 returns a 1370-byte error tile)
@@ -3316,7 +3539,8 @@ class DopplerRadarService:
 
         frames_b64: Dict[str, str] = {}
         frames_meta: List[Dict[str, Any]] = []
-        encode_jobs: List[Tuple[str, np.ndarray]] = []
+        encode_jobs: List[Tuple[str, np.ndarray, Optional[np.ndarray]]] = []
+        use_phase = bool(settings.radar_precip_phase_colors)
 
         for f in self._frames.values():
             fut_mult = (
@@ -3325,6 +3549,8 @@ class DopplerRadarService:
                 else ((f.offset_minutes / 15.0) if (f.is_future and f.offset_minutes > 0) else 0.0)
             )
             step_idx = max(1, min(8, int(round(fut_mult)))) if (0.0 < fut_mult <= (8.5 if settings.zus_accuracy_v2 else 1e9)) else 0
+            ph_rows: Optional[np.ndarray] = None
+            ph_cols: Optional[np.ndarray] = None
 
             if (
                 step_idx > 0
@@ -3347,6 +3573,7 @@ class DopplerRadarService:
                 )
                 rows_2d = base_rows[:, None] - drow_2d
                 cols_2d = base_cols[None, :] - dcol_2d
+                ph_rows, ph_cols = rows_2d, cols_2d
                 valid_mask = (
                     (rows_2d >= 0.0)
                     & (rows_2d <= self.GRID_H - 1)
@@ -3384,6 +3611,7 @@ class DopplerRadarService:
             else:
                 f_rows = base_rows - float(f.advect_drow)
                 f_cols = base_cols - float(f.advect_dcol)
+                ph_rows, ph_cols = f_rows, f_cols
                 valid_r = (f_rows >= 0.0) & (f_rows <= self.GRID_H - 1)
                 valid_c = (f_cols >= 0.0) & (f_cols <= self.GRID_W - 1)
                 if not np.any(valid_r) or not np.any(valid_c):
@@ -3414,7 +3642,12 @@ class DopplerRadarService:
             if sub is None or int(sub.max()) < 86:
                 frames_b64[f.frame_id] = ""
             else:
-                encode_jobs.append((f.frame_id, sub))
+                ph_sub = (
+                    self._sample_phase_4km(f.phase_grid, ph_rows, ph_cols)
+                    if (use_phase and f.phase_grid is not None and ph_rows is not None and ph_cols is not None)
+                    else None
+                )
+                encode_jobs.append((f.frame_id, sub, ph_sub))
 
             frames_meta.append(
                 {
@@ -3427,15 +3660,21 @@ class DopplerRadarService:
             )
 
         if encode_jobs:
-            def _encode_pack_item(item: Tuple[str, np.ndarray]) -> Tuple[str, str]:
-                fid, arr_sub = item
-                return (fid, base64.b64encode(_encode_palette_png_bytes(arr_sub, optimize=False)).decode("ascii"))
+            def _encode_pack_item(item: Tuple[str, np.ndarray, Optional[np.ndarray]]) -> Tuple[str, str]:
+                fid, arr_sub, arr_ph = item
+                raw_png = (
+                    _encode_phase_palette_png_bytes(arr_sub, arr_ph, optimize=False)
+                    if arr_ph is not None
+                    else _encode_palette_png_bytes(arr_sub, optimize=False)
+                )
+                return (fid, base64.b64encode(raw_png).decode("ascii"))
 
             for fid, b64_str in self._pack_executor.map(_encode_pack_item, encode_jobs):
                 frames_b64[fid] = b64_str
 
         return {
             "inConus": True,
+            "precipPhasePalette": use_phase,
             "bounds": [
                 [round(lat_south, 5), round(lon_west, 5)],
                 [round(lat_north, 5), round(lon_east, 5)],
@@ -3455,7 +3694,10 @@ class DopplerRadarService:
         snap_lat = round(lat * 4.0) / 4.0
         snap_lon = round(lon * 4.0) / 4.0
         live_fid = next((f.frame_id for f in reversed(list(self._frames.values())) if not f.is_future), "latest")
-        cache_key = f"regpack_10h:{live_fid}:{snap_lat:.2f}:{snap_lon:.2f}"
+        cache_key = (
+            f"regpack_12h:p{int(settings.radar_precip_phase_colors)}:"
+            f"g{int(settings.radar_hrrr_surface_gate)}:{live_fid}:{snap_lat:.2f}:{snap_lon:.2f}"
+        )
 
         if not hasattr(self, "_regional_pack_cache"):
             self._regional_pack_cache: OrderedDict[str, Dict[str, Any]] = OrderedDict()
@@ -3571,7 +3813,7 @@ class DopplerRadarService:
                     label=f.label,
                     offsetMinutes=f.offset_minutes,
                     isFuture=f.is_future,
-                    tileUrlTemplate=f"{prefix}/api/v1/radar/tiles/{f.frame_id}/{{z}}/{{x}}/{{y}}.png?v=11",
+                    tileUrlTemplate=f"{prefix}/api/v1/radar/tiles/{f.frame_id}/{{z}}/{{x}}/{{y}}.png?v=12",
                 )
             )
 
@@ -3590,6 +3832,7 @@ class DopplerRadarService:
             bounds=[self.LAT_MIN, self.LON_MIN, self.LAT_MAX, self.LON_MAX],
             frames=frames_out,
             localTelemetry=local_telemetry,
+            precipPhasePalette=bool(settings.radar_precip_phase_colors),
             cacheStats={
                 "framesInRam": len(self._frames),
                 "masterGridRamMb": ram_mb,

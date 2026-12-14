@@ -2,6 +2,14 @@
 
 All notable changes to this service will be documented in this file.
 
+## [v1.17.0] - 2026-12-13
+
+### 12-Hour Surface-Gated Radar, Rain/Mix/Snow Colors & Sharper Snowfall Maps
+- **12-Hour Future Radar**: Extended the future radar timeline from 10 hours to 12 hours.
+- **Ground-Level Precipitation Filtering**: Cross-checked future radar frames against modeled ground-level precipitation rates so dry upper-air echoes and melting-layer spikes do not appear as heavy storms when the surface stays dry.
+- **Rain, Mix, and Snow Color Coding**: Added precipitation-type color coding across live and future radar maps with runtime kill-switches to switch back to classic intensity or raw reflectivity anytime.
+- **Snowfall Map Contrast**: Refined winter snowfall map colors and opacity so adjacent accumulation bands stay clearly separated over dark basemaps.
+
 ## [v1.16.0] - 2026-12-13
 
 ### Live Activity Background Updates & Event-End Tracking

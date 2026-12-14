@@ -161,6 +161,7 @@ class RadarManifestResponse(BaseModel):
     bounds: List[float] = [23.0, -126.0, 50.0, -65.0]  # [south, west, north, east]
     frames: List[RadarFrameModel]
     localTelemetry: Optional[RadarLocalTelemetry] = None
+    precipPhasePalette: bool = False
     cacheStats: dict = {}
     generatedAt: datetime = Field(default_factory=lambda: datetime.now(timezone.utc))
 
