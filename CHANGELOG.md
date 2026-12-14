@@ -2,6 +2,14 @@
 
 All notable changes to this service will be documented in this file.
 
+## [v1.16.0] - 2026-12-13
+
+### Live Activity Background Updates & Event-End Tracking
+- **Continuous Background Updates**: Added server-driven Live Activity push updates so Lock Screen and Dynamic Island storm timelines stay current through the end of a weather event while the app is closed.
+- **Long-Duration Event Continuation**: Added automatic handoff past 8-hour system limits so multi-hour winter storms and extended alerts continue seamlessly.
+- **Automatic Cleanup**: Added automatic token cleanup and dismissal scheduling when weather alerts end, are cancelled, or are stopped by the user.
+- **Live Update Payload Feed**: Added a unified live-update payload endpoint for background notification refreshes.
+
 ## [v1.15.0] - 2026-12-13
 
 ### Winter Alert Snowfall Maps, Forecast Ranges & Weather Event Log

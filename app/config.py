@@ -83,6 +83,17 @@ class Settings(BaseSettings):
     event_log_minutes: int = 10
     nwp_cache_grid_deg: float = 0.08
     station_max_age_minutes: int = 65  # Reject stale surface station observations older than 65m
+
+    # APNs Live Activity Push
+    apns_key_path: str = ""
+    apns_key_id: str = ""
+    apns_team_id: str = ""
+    apns_bundle_id: str = "com.zuscast.mobile"
+    apns_use_sandbox: bool = False
+    live_activity_enabled: bool = True
+    live_activity_refresh_minutes: int = 15
+    live_activity_chain_after_seconds: int = 27000  # 7h 30m
+    live_activity_test_seconds: int = 0             # dev flag LIVE_ACTIVITY_TEST_SECONDS
     
     class Config:
         env_file = ".env"

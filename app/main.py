@@ -17,6 +17,7 @@ from app.services.satellite_cloud_service import satellite_cloud_service
 from app.services.http_client import http_pool
 from app.services.snowfall_service import snowfall_service
 from app.services.weather_event_log import weather_event_log
+from app.services.live_activity_push import apns_live_activity_client, run_live_activity_push_cycle
 
 BENCHMARK_CELLS: List[Tuple[str, float, float, str]] = [
     ("Seattle", 47.6062, -122.3321, "marine_pnw"),
@@ -183,6 +184,25 @@ async def _background_event_log_loop():
         await asyncio.sleep(max(5, settings.event_log_minutes) * 60)
 
 
+async def _background_live_activity_loop():
+    """Pushes APNs updates for active iOS Live Activities and chains past the 8h cap."""
+    await asyncio.sleep(15)
+    while True:
+        try:
+            if settings.live_activity_enabled:
+                await run_live_activity_push_cycle()
+        except asyncio.CancelledError:
+            break
+        except Exception as e:
+            print(f"⚠️ Live Activity push loop warning: {e}")
+        sleep_s = (
+            max(10, min(60, settings.live_activity_test_seconds))
+            if settings.live_activity_test_seconds > 0
+            else max(5, settings.live_activity_refresh_minutes) * 60
+        )
+        await asyncio.sleep(sleep_s)
+
+
 async def _background_verification_loop():
     """
     Continuously refreshes active "Follow-the-User" grid cells every 2 hours
@@ -288,7 +308,9 @@ async def lifespan(app: FastAPI):
     widget_warm_task = asyncio.create_task(_background_widget_warm_loop())
     snowfall_task = asyncio.create_task(_background_snowfall_loop())
     event_log_task = asyncio.create_task(_background_event_log_loop())
+    live_activity_task = asyncio.create_task(_background_live_activity_loop())
     yield
+    live_activity_task.cancel()
     event_log_task.cancel()
     snowfall_task.cancel()
     doppler_task.cancel()
@@ -296,6 +318,7 @@ async def lifespan(app: FastAPI):
     sat_cloud_task.cancel()
     bg_task.cancel()
     widget_warm_task.cancel()
+    await apns_live_activity_client.aclose()
     await http_pool.close()
     await db_manager.disconnect()
     print(f"⚡️ {settings.app_name} shutting down...")

@@ -21,7 +21,7 @@ done
 echo "⚡️ Deploying ZüsAPI to ${PANDA_HOST}:${REMOTE_DIR}..."
 
 # 1. Ensure remote directory exists
-ssh "${PANDA_HOST}" "mkdir -p ${REMOTE_DIR}"
+ssh "${PANDA_HOST}" "mkdir -p ${REMOTE_DIR} ${REMOTE_DIR}/secrets"
 
 # 1b. Pre-deploy rollback snapshot (code, live container image tag, and DB dump)
 if [ "${SKIP_SNAPSHOT}" -eq 0 ]; then
@@ -50,6 +50,7 @@ if [ -f "${REMOTE_APP}/docker-compose.yml" ]; then
   rsync -a --delete \
     --exclude '.env' \
     --exclude 'data' \
+    --exclude 'secrets' \
     --exclude '__pycache__' \
     --exclude '.pytest_cache' \
     "${REMOTE_APP}/" "${ROLLBACK_DIR}/"
@@ -72,6 +73,7 @@ rsync -avz --delete \
   --exclude '.venv' \
   --exclude '.env' \
   --exclude 'data' \
+  --exclude 'secrets' \
   ./ "${PANDA_HOST}:${REMOTE_DIR}/"
 
 # 3. Build & start docker compose

@@ -57,8 +57,16 @@ services:
       - GOOGLE_PLAY_PACKAGE_NAME=${GOOGLE_PLAY_PACKAGE_NAME:-com.zuscast.mobile}
       - GOOGLE_SERVICE_ACCOUNT_JSON=${GOOGLE_SERVICE_ACCOUNT_JSON:-}
       - GOOGLE_RTDN_WEBHOOK_TOKEN=${GOOGLE_RTDN_WEBHOOK_TOKEN:-}
+      - APNS_KEY_PATH=${APNS_KEY_PATH:-}
+      - APNS_KEY_ID=${APNS_KEY_ID:-}
+      - APNS_TEAM_ID=${APNS_TEAM_ID:-}
+      - APNS_BUNDLE_ID=${APNS_BUNDLE_ID:-com.zuscast.mobile}
+      - APNS_USE_SANDBOX=${APNS_USE_SANDBOX:-false}
+      - LIVE_ACTIVITY_ENABLED=${LIVE_ACTIVITY_ENABLED:-true}
+      - LIVE_ACTIVITY_TEST_SECONDS=${LIVE_ACTIVITY_TEST_SECONDS:-0}
     volumes:
       - zus-api-data:/app/data
+      - ./secrets:/app/secrets:ro
     healthcheck:
       test: ["CMD-SHELL", "curl -fsS http://localhost:8000/api/v1/health || exit 1"]
       interval: 30s

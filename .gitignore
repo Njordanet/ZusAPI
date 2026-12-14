@@ -9,6 +9,8 @@ env/
 .DS_Store
 *.log
 data/
+secrets/
+*.p8
 *.db
 *.sqlite
 
