@@ -73,6 +73,14 @@ class Settings(BaseSettings):
     satellite_cloud_enabled: bool = True
     mrms_dualpol_enabled: bool = True
     benchmark_panel_enabled: bool = True
+    snowfall_enabled: bool = True  # Regional snowfall forecast maps for winter alerts
+    snowfall_max_hours: int = 72
+    snowfall_refresh_minutes: int = 20
+    snowfall_keep_runs: int = 2            # current run + the one before (clients may still hold its tile URLs)
+    snowfall_max_disk_gb: float = 6.0      # hard cap for all stored snowfall runs
+    snowfall_min_free_gb: float = 15.0     # never start a download below this much free disk
+    event_log_enabled: bool = True         # permanent log of weather alerts for the year-end recap
+    event_log_minutes: int = 10
     nwp_cache_grid_deg: float = 0.08
     station_max_age_minutes: int = 65  # Reject stale surface station observations older than 65m
     

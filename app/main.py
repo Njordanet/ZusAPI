@@ -1,5 +1,6 @@
 import asyncio
-from typing import List, Set, Tuple
+from datetime import datetime, timezone
+from typing import Any, Dict, List, Set, Tuple
 from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.middleware.gzip import GZipMiddleware
@@ -14,6 +15,8 @@ from app.services.mrms_dualpol_service import mrms_dualpol_service
 from app.services.lightning_service import lightning_service
 from app.services.satellite_cloud_service import satellite_cloud_service
 from app.services.http_client import http_pool
+from app.services.snowfall_service import snowfall_service
+from app.services.weather_event_log import weather_event_log
 
 BENCHMARK_CELLS: List[Tuple[str, float, float, str]] = [
     ("Seattle", 47.6062, -122.3321, "marine_pnw"),
@@ -94,6 +97,90 @@ async def _background_satellite_cloud_loop():
         except Exception as e:
             print(f"⚠️ Satellite cloud ingestion loop warning: {e}")
         await asyncio.sleep(300)
+
+
+async def _background_snowfall_loop():
+    """
+    Keeps the regional snowfall forecast current: reloads the last run from disk on boot,
+    then checks for a newer issue every `snowfall_refresh_minutes` (download + decode run
+    off the event loop).
+    """
+    await asyncio.sleep(3)
+    if settings.snowfall_enabled:
+        try:
+            await asyncio.to_thread(snowfall_service.load_latest_from_disk)
+        except Exception as e:
+            print(f"⚠️ Snowfall warm-start warning: {e}")
+    while True:
+        try:
+            if settings.snowfall_enabled:
+                await snowfall_service.refresh()
+        except asyncio.CancelledError:
+            break
+        except Exception as e:
+            snowfall_service.last_error = str(e)
+            print(f"⚠️ Snowfall ingestion loop warning: {e}")
+        await asyncio.sleep(max(5, settings.snowfall_refresh_minutes) * 60)
+
+
+async def sync_weather_event_log() -> Dict[str, Any]:
+    """One pass: record every active US alert, then the snowfall forecast for winter ones (once per issue)."""
+    from app.api.v1.endpoints.snowfall import _alert_rings, _parse_iso
+    from app.services.snowfall_service import is_winter_event
+
+    client = http_pool.get_client()
+    r = await client.get(
+        f"{settings.nws_base_url}/alerts/active",
+        headers={"Accept": "application/geo+json"},
+        timeout=30.0,
+    )
+    r.raise_for_status()
+    features = r.json().get("features", [])
+    new = await asyncio.to_thread(weather_event_log.record_alerts, features)
+
+    run = snowfall_service.current
+    snow_logged = 0
+    if run is not None:
+        now = datetime.now(timezone.utc)
+        for f in features:
+            p = f.get("properties") or {}
+            if not is_winter_event(p.get("event", "")) or snow_logged >= 25:
+                continue
+            alert_id = str(p.get("id") or f.get("id") or "")
+            series = await asyncio.to_thread(weather_event_log.series_of, alert_id)
+            if not series or await asyncio.to_thread(weather_event_log.has_snowfall, series, run.tag):
+                continue
+            start = _parse_iso(p.get("onset") or p.get("effective"))
+            end = _parse_iso(p.get("ends")) or _parse_iso(p.get("expires"))
+            if start is None or end is None or end <= now:
+                continue
+            win = run.window(start, end)
+            if win is None:
+                continue
+            rings = await _alert_rings(client, f)
+            stats = await asyncio.to_thread(run.area_stats, rings, win["k0"], win["k1"]) if rings else None
+            if not stats:
+                continue
+            await asyncio.to_thread(
+                weather_event_log.record_snowfall,
+                series, run.tag, alert_id, start.isoformat(), end.isoformat(), stats,
+            )
+            snow_logged += 1
+    return {"alerts": len(features), "new": new, "snowfallLogged": snow_logged}
+
+
+async def _background_event_log_loop():
+    """Keeps the permanent weather-event log (year-end recap) current."""
+    await asyncio.sleep(20)
+    while True:
+        try:
+            if settings.event_log_enabled:
+                await sync_weather_event_log()
+        except asyncio.CancelledError:
+            break
+        except Exception as e:
+            print(f"⚠️ Weather event log warning: {e}")
+        await asyncio.sleep(max(5, settings.event_log_minutes) * 60)
 
 
 async def _background_verification_loop():
@@ -199,7 +286,11 @@ async def lifespan(app: FastAPI):
     sat_cloud_task = asyncio.create_task(_background_satellite_cloud_loop())
     bg_task = asyncio.create_task(_background_verification_loop())
     widget_warm_task = asyncio.create_task(_background_widget_warm_loop())
+    snowfall_task = asyncio.create_task(_background_snowfall_loop())
+    event_log_task = asyncio.create_task(_background_event_log_loop())
     yield
+    event_log_task.cancel()
+    snowfall_task.cancel()
     doppler_task.cancel()
     lightning_task.cancel()
     sat_cloud_task.cancel()

@@ -2,6 +2,20 @@
 
 All notable changes to this service will be documented in this file.
 
+## [v1.15.0] - 2026-12-13
+
+### Winter Alert Snowfall Maps, Forecast Ranges & Weather Event Log
+- **Snowfall Map Tiles**: Added a continental US expected-snowfall layer, refreshed automatically, with map tiles that cover any winter alert's own start-to-end window.
+- **Alert Snowfall Summaries**: Added per-alert snowfall summaries with the expected total for a location, a likely range, low and high ends, chance-of-at-least thresholds, a confidence level with its reason, and a rain-or-mix versus snow water split.
+- **Mixed-Precipitation Accuracy**: Mixed-precipitation hours above freezing no longer count toward snow accumulation.
+- **Automatic Storage Cleanup**: Kept only the newest forecast data, with a disk-usage cap and a free-space floor so forecast downloads never fill the drive.
+- **Weather Event Log**: Added a permanent, compact log of US weather alerts (stitched across updates) and winter-alert snowfall forecasts to power a year-end recap. No user locations are stored.
+
+## [v1.14.3] - 2026-12-13
+
+### Alert End Times
+- **Event End Time Preference**: Preferred an alert's event end time over its bulletin expiry.
+
 ## [v1.14.2] - 2026-12-12
 
 ### Live Radar Latency Compensation, Stale-Station Gating & Adaptive Precip Caching
