@@ -10,7 +10,7 @@ from __future__ import annotations
 
 import sqlite3
 import threading
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
@@ -33,9 +33,15 @@ CREATE TABLE IF NOT EXISTS live_activity_registrations (
     created_at         TEXT NOT NULL,
     updated_at         TEXT NOT NULL,
     last_pushed_at     TEXT,
-    last_content_hash  TEXT
+    last_content_hash  TEXT,
+    chain_attempted_at TEXT
 );
 CREATE INDEX IF NOT EXISTS idx_la_alert_end ON live_activity_registrations (alert_end);
+CREATE INDEX IF NOT EXISTS idx_la_pts_token ON live_activity_registrations (push_to_start_token);
+CREATE TABLE IF NOT EXISTS ended_live_activity_tokens (
+    activity_token TEXT PRIMARY KEY,
+    ended_at       TEXT NOT NULL
+);
 """
 
 
@@ -60,6 +66,14 @@ class LiveActivityStore:
         if not self._ready:
             conn.execute("PRAGMA journal_mode = WAL;")
             conn.executescript(_SCHEMA)
+            cols = {
+                str(r["name"])
+                for r in conn.execute("PRAGMA table_info(live_activity_registrations)").fetchall()
+            }
+            if "chain_attempted_at" not in cols:
+                conn.execute(
+                    "ALTER TABLE live_activity_registrations ADD COLUMN chain_attempted_at TEXT"
+                )
             self._ready = True
         return conn
 
@@ -151,6 +165,110 @@ class LiveActivityStore:
                 (activity_token,),
             )
             return cur.rowcount > 0
+
+    def mark_ended(self, activity_token: str, now: Optional[datetime] = None) -> bool:
+        now_dt = now or datetime.now(timezone.utc)
+        if now_dt.tzinfo is None:
+            now_dt = now_dt.replace(tzinfo=timezone.utc)
+        now_iso = now_dt.isoformat()
+        cutoff_iso = (now_dt - timedelta(hours=24)).isoformat()
+        with self._lock, self._connect() as conn:
+            cur = conn.execute(
+                "DELETE FROM live_activity_registrations WHERE activity_token = ?",
+                (activity_token,),
+            )
+            conn.execute(
+                """
+                INSERT INTO ended_live_activity_tokens (activity_token, ended_at)
+                VALUES (?, ?)
+                ON CONFLICT(activity_token) DO UPDATE SET ended_at = excluded.ended_at
+                """,
+                (activity_token, now_iso),
+            )
+            conn.execute(
+                "DELETE FROM ended_live_activity_tokens WHERE ended_at < ?",
+                (cutoff_iso,),
+            )
+            return cur.rowcount > 0
+
+    def is_recently_ended(
+        self,
+        activity_token: str,
+        *,
+        ttl_seconds: int = 3600,
+        now: Optional[datetime] = None,
+    ) -> bool:
+        with self._lock, self._connect() as conn:
+            row = conn.execute(
+                "SELECT ended_at FROM ended_live_activity_tokens WHERE activity_token = ?",
+                (activity_token,),
+            ).fetchone()
+        if not row:
+            return False
+        raw = str(row["ended_at"]).replace("Z", "+00:00").replace("z", "+00:00")
+        try:
+            ended_dt = datetime.fromisoformat(raw)
+        except ValueError:
+            return False
+        if ended_dt.tzinfo is None:
+            ended_dt = ended_dt.replace(tzinfo=timezone.utc)
+        now_dt = now or datetime.now(timezone.utc)
+        if now_dt.tzinfo is None:
+            now_dt = now_dt.replace(tzinfo=timezone.utc)
+        return (now_dt - ended_dt).total_seconds() <= ttl_seconds
+
+    def mark_chain_attempted(self, activity_token: str, attempted_at: datetime) -> None:
+        attempted_iso = attempted_at.isoformat()
+        with self._lock, self._connect() as conn:
+            conn.execute(
+                """UPDATE live_activity_registrations
+                   SET chain_attempted_at = ?, updated_at = ?
+                   WHERE activity_token = ?""",
+                (attempted_iso, attempted_iso, activity_token),
+            )
+
+    def list_by_push_to_start_token(
+        self,
+        push_to_start_token: str,
+        *,
+        exclude_activity_token: Optional[str] = None,
+    ) -> List[Dict[str, Any]]:
+        if not push_to_start_token:
+            return []
+        with self._lock, self._connect() as conn:
+            if exclude_activity_token is not None:
+                rows = conn.execute(
+                    """SELECT * FROM live_activity_registrations
+                       WHERE push_to_start_token = ? AND activity_token != ?
+                       ORDER BY created_at ASC, activity_token ASC""",
+                    (push_to_start_token, exclude_activity_token),
+                ).fetchall()
+            else:
+                rows = conn.execute(
+                    """SELECT * FROM live_activity_registrations
+                       WHERE push_to_start_token = ?
+                       ORDER BY created_at ASC, activity_token ASC""",
+                    (push_to_start_token,),
+                ).fetchall()
+        return [dict(r) for r in rows]
+
+    def has_newer_for_push_to_start_token(
+        self,
+        push_to_start_token: str,
+        *,
+        after_created_at: str,
+        exclude_activity_token: str,
+    ) -> bool:
+        if not push_to_start_token:
+            return False
+        with self._lock, self._connect() as conn:
+            row = conn.execute(
+                """SELECT 1 FROM live_activity_registrations
+                   WHERE push_to_start_token = ? AND activity_token != ? AND created_at > ?
+                   LIMIT 1""",
+                (push_to_start_token, exclude_activity_token, after_created_at),
+            ).fetchone()
+        return row is not None
 
     def clear_push_to_start_token(self, activity_token: str) -> None:
         with self._lock, self._connect() as conn:

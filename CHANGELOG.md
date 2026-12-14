@@ -2,6 +2,12 @@
 
 All notable changes to this service will be documented in this file.
 
+## [v1.17.1] - 2026-12-14
+
+### Live Activity Reliability & Winter Nowcast Precision
+- **Live Activity Chaining & Deduplication**: Made long-duration Live Activity handoffs idempotent across transient push delivery timeouts, automatically ended superseded activities per device, and prevented stale tokens from re-registering.
+- **Winter Nowcast Dry-Radar Precision**: Calibrated light-snow station rates using prevailing visibility and gauge measurements, cross-checked nearby surface weather reports against live radar boundaries while preserving shallow sub-beam snow, and masked out coarse model precipitation bleeding into zero-probability dry minutes.
+
 ## [v1.17.0] - 2026-12-13
 
 ### 12-Hour Surface-Gated Radar, Rain/Mix/Snow Colors & Sharper Snowfall Maps

@@ -5,6 +5,10 @@ from fastapi import APIRouter, Query
 from pydantic import BaseModel, Field
 
 from app.services.live_activity_payload import build_live_activity_payload_from_weather_response
+from app.services.live_activity_push import (
+    apns_live_activity_client,
+    end_superseded_live_activity,
+)
 from app.services.live_activity_store import live_activity_store
 from app.services.weather_provider import weather_service
 
@@ -36,9 +40,19 @@ class LiveActivityUnregisterRequest(BaseModel):
 
 @router.post("/register")
 async def register_live_activity(req: LiveActivityRegisterRequest) -> Dict[str, Any]:
+    token = req.activityToken.strip()
+    pts = req.pushToStartToken.strip() if req.pushToStartToken else None
+    if live_activity_store.is_recently_ended(token):
+        return {"status": "ignored_ended", "activityToken": token}
+
+    superseded = (
+        live_activity_store.list_by_push_to_start_token(pts, exclude_activity_token=token)
+        if pts
+        else []
+    )
     saved = live_activity_store.upsert(
-        activity_token=req.activityToken.strip(),
-        push_to_start_token=req.pushToStartToken.strip() if req.pushToStartToken else None,
+        activity_token=token,
+        push_to_start_token=pts,
         kind=req.kind,
         alert_id=req.alertId.strip() if req.alertId else None,
         alert_end=req.alertEnd.strip(),
@@ -50,12 +64,19 @@ async def register_live_activity(req: LiveActivityRegisterRequest) -> Dict[str, 
         platform=req.platform,
         app_version=req.appVersion,
     )
-    return {"status": "registered", **saved}
+    for old_reg in superseded:
+        await end_superseded_live_activity(
+            str(old_reg["activity_token"]),
+            old_reg,
+            store=live_activity_store,
+            apns_client=apns_live_activity_client,
+        )
+    return {"status": "registered", **saved, "superseded": len(superseded)}
 
 
 @router.post("/unregister")
 async def unregister_live_activity(req: LiveActivityUnregisterRequest) -> Dict[str, Any]:
-    deleted = live_activity_store.delete(req.activityToken.strip())
+    deleted = live_activity_store.mark_ended(req.activityToken.strip())
     return {"status": "unregistered", "deleted": deleted}
 
 

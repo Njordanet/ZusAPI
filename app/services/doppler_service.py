@@ -3121,9 +3121,11 @@ class DopplerRadarService:
         virga_factor = max(0.45, min(1.50, float(radar_zr_factor or 1.0)))
         if not station_wet and temp_c is not None and dewpoint_c is not None:
             dp_spread = max(0.0, float(temp_c) - float(dewpoint_c))
-            if dp_spread > 6.0:
+            if resolved_phase == "snow" and dp_spread >= 3.5:
+                virga_factor = round(min(1.0, virga_factor), 3)
+            elif dp_spread > 6.0:
                 evap_mult = max(0.20, min(1.0, 1.0 - 0.065 * (dp_spread - 6.0)))
-                virga_factor = round(virga_factor * evap_mult, 3)
+                virga_factor = round(min(1.0, virga_factor) * evap_mult, 3)
 
         dry_ground_truth_gate = bool(
             station_checked

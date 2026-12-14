@@ -659,3 +659,318 @@ process.stdout.write(JSON.stringify(results));
         js_payload = js_results[fx["name"]]
         assert js_payload is not None, fx["name"]
         assert to_apns_content_state(py_payload) == to_apns_content_state(js_payload), fx["name"]
+
+
+@pytest.mark.asyncio
+async def test_chaining_read_timeout_does_not_retry_push_to_start(tmp_path: Path):
+    key_path, _ = _make_ephemeral_p8(tmp_path)
+    store = LiveActivityStore(path=tmp_path / "timeout.db")
+    sent_requests: List[Dict[str, Any]] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        token = request.url.path.split("/")[-1]
+        body = json.loads(request.content.decode("utf-8"))
+        sent_requests.append({"token": token, "body": body})
+        if token == "pts-token-timeout":
+            raise httpx.ReadTimeout("", request=request)
+        return httpx.Response(200)
+
+    client = ApnsLiveActivityClient(
+        key_path=str(key_path),
+        key_id="KEY1234567",
+        team_id="TEAM123456",
+        bundle_id="com.zuscast.mobile",
+        use_sandbox=False,
+        transport=httpx.MockTransport(handler),
+    )
+
+    now_dt = datetime(2026, 12, 14, 15, 0, tzinfo=timezone.utc)
+    alert_end_long = now_dt + timedelta(hours=12)
+    resp = _sample_weather_response(now_dt, alert_end_long)
+
+    async def fake_forecast(lat: float, lon: float, city: str):
+        return resp
+
+    async def fake_alerts_active():
+        return {"urn:oid:test-winter-1"}, {"urn:oid:test-winter-1": alert_end_long}
+
+    store.upsert(
+        activity_token="act-timeout",
+        push_to_start_token="pts-token-timeout",
+        kind="alert",
+        alert_id="urn:oid:test-winter-1",
+        alert_end=alert_end_long.isoformat(),
+        lat=42.28,
+        lon=-83.74,
+        location_name="Ann Arbor",
+        now=now_dt - timedelta(hours=7, minutes=35),
+    )
+
+    stats1 = await run_live_activity_push_cycle(
+        store=store,
+        apns_client=client,
+        now=now_dt,
+        fetch_forecast=fake_forecast,
+        fetch_active_alerts=fake_alerts_active,
+    )
+    assert stats1["chained"] == 0
+    assert stats1["updated"] == 1
+    rows = store.list_all()
+    assert len(rows) == 1
+    assert rows[0]["chain_attempted_at"] is not None
+
+    stats2 = await run_live_activity_push_cycle(
+        store=store,
+        apns_client=client,
+        now=now_dt + timedelta(minutes=15),
+        fetch_forecast=fake_forecast,
+        fetch_active_alerts=fake_alerts_active,
+    )
+    assert stats2["chained"] == 0
+    assert stats2["updated"] == 1
+
+    start_requests = [r for r in sent_requests if r["body"]["aps"]["event"] == "start"]
+    assert len(start_requests) == 1
+    assert start_requests[0]["token"] == "pts-token-timeout"
+    update_requests = [r for r in sent_requests if r["body"]["aps"]["event"] == "update"]
+    assert len(update_requests) == 2
+
+    await client.aclose()
+
+
+@pytest.mark.asyncio
+async def test_chaining_read_timeout_detects_concurrent_successor_registration(tmp_path: Path):
+    key_path, _ = _make_ephemeral_p8(tmp_path)
+    store = LiveActivityStore(path=tmp_path / "race.db")
+    sent_requests: List[Dict[str, Any]] = []
+
+    now_dt = datetime(2026, 12, 14, 15, 0, tzinfo=timezone.utc)
+    alert_end_long = now_dt + timedelta(hours=12)
+    resp = _sample_weather_response(now_dt, alert_end_long)
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        token = request.url.path.split("/")[-1]
+        body = json.loads(request.content.decode("utf-8"))
+        sent_requests.append({"token": token, "body": body})
+        if token == "pts-token-race":
+            store.upsert(
+                activity_token="act-new-race",
+                push_to_start_token="pts-token-race",
+                kind="alert",
+                alert_id="urn:oid:test-winter-1",
+                alert_end=alert_end_long.isoformat(),
+                lat=42.28,
+                lon=-83.74,
+                location_name="Ann Arbor",
+                now=now_dt + timedelta(seconds=1),
+            )
+            raise httpx.ReadTimeout("", request=request)
+        return httpx.Response(200)
+
+    client = ApnsLiveActivityClient(
+        key_path=str(key_path),
+        key_id="KEY1234567",
+        team_id="TEAM123456",
+        bundle_id="com.zuscast.mobile",
+        use_sandbox=False,
+        transport=httpx.MockTransport(handler),
+    )
+
+    async def fake_forecast(lat: float, lon: float, city: str):
+        return resp
+
+    async def fake_alerts_active():
+        return {"urn:oid:test-winter-1"}, {"urn:oid:test-winter-1": alert_end_long}
+
+    store.upsert(
+        activity_token="act-old-race",
+        push_to_start_token="pts-token-race",
+        kind="alert",
+        alert_id="urn:oid:test-winter-1",
+        alert_end=alert_end_long.isoformat(),
+        lat=42.28,
+        lon=-83.74,
+        location_name="Ann Arbor",
+        now=now_dt - timedelta(hours=7, minutes=35),
+    )
+
+    stats1 = await run_live_activity_push_cycle(
+        store=store,
+        apns_client=client,
+        now=now_dt,
+        fetch_forecast=fake_forecast,
+        fetch_active_alerts=fake_alerts_active,
+    )
+    assert stats1["chained"] == 1
+    assert stats1["deleted"] == 1
+    assert [r["activity_token"] for r in store.list_all()] == ["act-new-race"]
+    assert any(
+        r["token"] == "act-old-race" and r["body"]["aps"]["event"] == "end"
+        for r in sent_requests
+    )
+
+    stats2 = await run_live_activity_push_cycle(
+        store=store,
+        apns_client=client,
+        now=now_dt + timedelta(minutes=1),
+        fetch_forecast=fake_forecast,
+        fetch_active_alerts=fake_alerts_active,
+    )
+    assert stats2["chained"] == 0
+    assert stats2["updated"] == 1
+    start_requests = [r for r in sent_requests if r["body"]["aps"]["event"] == "start"]
+    assert len(start_requests) == 1
+
+    await client.aclose()
+
+
+@pytest.mark.asyncio
+async def test_cycle_deduplicates_multiple_rows_for_same_push_to_start_token(tmp_path: Path):
+    key_path, _ = _make_ephemeral_p8(tmp_path)
+    store = LiveActivityStore(path=tmp_path / "dedup.db")
+    sent_requests: List[Dict[str, Any]] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        token = request.url.path.split("/")[-1]
+        body = json.loads(request.content.decode("utf-8"))
+        sent_requests.append({"token": token, "body": body})
+        return httpx.Response(200)
+
+    client = ApnsLiveActivityClient(
+        key_path=str(key_path),
+        key_id="KEY1234567",
+        team_id="TEAM123456",
+        bundle_id="com.zuscast.mobile",
+        use_sandbox=False,
+        transport=httpx.MockTransport(handler),
+    )
+
+    now_dt = datetime(2026, 12, 14, 15, 0, tzinfo=timezone.utc)
+    alert_end_long = now_dt + timedelta(hours=12)
+    resp = _sample_weather_response(now_dt, alert_end_long)
+
+    async def fake_forecast(lat: float, lon: float, city: str):
+        return resp
+
+    async def fake_alerts_active():
+        return {"urn:oid:test-winter-1"}, {"urn:oid:test-winter-1": alert_end_long}
+
+    for tok, mins_ago in (("act-dup-1", 35), ("act-dup-2", 20), ("act-dup-3", 5)):
+        store.upsert(
+            activity_token=tok,
+            push_to_start_token="pts-dup",
+            kind="alert",
+            alert_id="urn:oid:test-winter-1",
+            alert_end=alert_end_long.isoformat(),
+            lat=42.28,
+            lon=-83.74,
+            location_name="Ann Arbor",
+            now=now_dt - timedelta(minutes=mins_ago),
+        )
+
+    stats = await run_live_activity_push_cycle(
+        store=store,
+        apns_client=client,
+        now=now_dt,
+        fetch_forecast=fake_forecast,
+        fetch_active_alerts=fake_alerts_active,
+    )
+    assert stats["updated"] == 1
+    assert stats["ended"] == 2
+    assert stats["deleted"] == 2
+    assert store.count() == 1
+    assert store.list_all()[0]["activity_token"] == "act-dup-3"
+    assert store.is_recently_ended("act-dup-1", now=now_dt) is True
+    assert store.is_recently_ended("act-dup-2", now=now_dt) is True
+
+    ended_reqs = [r for r in sent_requests if r["body"]["aps"]["event"] == "end"]
+    assert {r["token"] for r in ended_reqs} == {"act-dup-1", "act-dup-2"}
+    for r in ended_reqs:
+        assert r["body"]["aps"]["dismissal-date"] == int(now_dt.timestamp())
+
+    update_reqs = [r for r in sent_requests if r["body"]["aps"]["event"] == "update"]
+    assert [r["token"] for r in update_reqs] == ["act-dup-3"]
+
+    await client.aclose()
+
+
+def test_register_supersedes_older_token_and_ignores_late_reregister(tmp_path: Path):
+    key_path, _ = _make_ephemeral_p8(tmp_path)
+    test_store = LiveActivityStore(path=tmp_path / "supersede.db")
+    sent_requests: List[Dict[str, Any]] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        token = request.url.path.split("/")[-1]
+        body = json.loads(request.content.decode("utf-8"))
+        sent_requests.append({"token": token, "body": body})
+        return httpx.Response(200)
+
+    mock_apns = ApnsLiveActivityClient(
+        key_path=str(key_path),
+        key_id="KEY1234567",
+        team_id="TEAM123456",
+        bundle_id="com.zuscast.mobile",
+        use_sandbox=False,
+        transport=httpx.MockTransport(handler),
+    )
+
+    now_dt = datetime(2026, 12, 14, 15, 0, tzinfo=timezone.utc)
+    resp = _sample_weather_response(now_dt, now_dt + timedelta(hours=10))
+
+    async def fake_get_forecast(**kwargs):
+        return resp
+
+    with (
+        patch("app.api.v1.endpoints.live_activities.live_activity_store", test_store),
+        patch("app.api.v1.endpoints.live_activities.apns_live_activity_client", mock_apns),
+        patch("app.api.v1.endpoints.live_activities.weather_service.get_forecast", side_effect=fake_get_forecast),
+    ):
+        client = TestClient(app)
+        base_payload = {
+            "pushToStartToken": "pts-shared-1",
+            "kind": "alert",
+            "alertId": "urn:oid:test-winter-1",
+            "alertEnd": (now_dt + timedelta(hours=10)).isoformat(),
+            "lat": 42.28149,
+            "lon": -83.74832,
+            "locationName": "Ann Arbor",
+            "units": {"temp": "F", "precip": "in"},
+            "platform": "ios",
+            "appVersion": "2.43.0",
+        }
+
+        reg_a = client.post(
+            "/api/v1/live-activities/register",
+            json={**base_payload, "activityToken": "tok-old-123456"},
+        )
+        assert reg_a.status_code == 200
+        assert reg_a.json()["status"] == "registered"
+        assert test_store.count() == 1
+
+        reg_b = client.post(
+            "/api/v1/live-activities/register",
+            json={**base_payload, "activityToken": "tok-new-123456"},
+        )
+        assert reg_b.status_code == 200
+        b_json = reg_b.json()
+        assert b_json["status"] == "registered"
+        assert b_json["superseded"] == 1
+        assert test_store.count() == 1
+        assert test_store.list_all()[0]["activity_token"] == "tok-new-123456"
+        assert any(
+            r["token"] == "tok-old-123456" and r["body"]["aps"]["event"] == "end"
+            for r in sent_requests
+        )
+
+        late_a = client.post(
+            "/api/v1/live-activities/register",
+            json={**base_payload, "activityToken": "tok-old-123456"},
+        )
+        assert late_a.status_code == 200
+        assert late_a.json() == {"status": "ignored_ended", "activityToken": "tok-old-123456"}
+        assert test_store.count() == 1
+        assert test_store.list_all()[0]["activity_token"] == "tok-new-123456"
+        assert not any(
+            r["token"] == "tok-new-123456" and r["body"]["aps"]["event"] == "end"
+            for r in sent_requests
+        )

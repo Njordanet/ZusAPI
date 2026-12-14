@@ -110,14 +110,66 @@ def parse_metar_visib_km(visib_val: Any) -> Optional[float]:
         return None
 
 
+def is_trace_metar_wx(
+    wx_str: Optional[str],
+    *,
+    visibility_km: Optional[float] = None,
+    gauge_zero: bool = False,
+    maintenance_flag: bool = False,
+    dp_spread_c: Optional[float] = None,
+) -> bool:
+    """
+    Returns True when a METAR present-weather string represents trace light precipitation
+    (e.g. '-SN', '-DZ', '-RA' with zero gauge accumulation and >=10 km visibility)
+    rather than measurable overhead precipitation.
+    """
+    if not wx_str:
+        return False
+
+    wx = str(wx_str).upper().strip()
+    tokens = [t for t in wx.split() if not t.startswith("VC")]
+    if not tokens:
+        return False
+
+    joined = " ".join(tokens)
+    if (
+        "+" in joined
+        or "TS" in joined
+        or "GR" in joined
+        or "SQ" in joined
+        or any(k in joined for k in ("FZRA", "FZDZ", "PL", "IC"))
+    ):
+        return False
+
+    non_light_precip = {"SN", "SG", "GS", "DZ", "RA", "SHRA", "SHSN", "SH", "UP"}
+    if any(t in non_light_precip for t in tokens):
+        return False
+
+    precip_cores = ("SN", "SG", "GS", "DZ", "RA", "SH", "UP")
+    has_light_precip = any(
+        t.startswith("-") and any(k in t for k in precip_cores)
+        for t in tokens
+    )
+    if not has_light_precip:
+        return False
+
+    return bool(gauge_zero and visibility_km is not None and float(visibility_km) >= 11.0)
+
+
 def parse_metar_wx(
-    wx_str: Optional[str], precip_in: Optional[float] = None
+    wx_str: Optional[str],
+    precip_in: Optional[float] = None,
+    *,
+    visibility_km: Optional[float] = None,
+    gauge_zero: bool = False,
+    maintenance_flag: bool = False,
+    dp_spread_c: Optional[float] = None,
 ) -> Tuple[Optional[WeatherCondition], Optional[int], float]:
     """
     Translates ICAO METAR present weather string (e.g. '-RA', 'RA', '+TSRA', '-DZ', '-SN', 'FG')
     into (WeatherCondition, wmo_code, estimated_mm_hr).
     """
-    base_mmhr = round(float(precip_in) * 25.4, 2) if (precip_in and precip_in > 0) else 0.0
+    base_mmhr = round(float(precip_in) * 25.4, 2) if (precip_in is not None and float(precip_in) >= 0.01) else 0.0
     if not wx_str:
         return (None, None, base_mmhr)
 
@@ -128,6 +180,20 @@ def parse_metar_wx(
         return (None, None, base_mmhr)
 
     joined = " ".join(tokens)
+    trace_mmhr: Optional[float] = None
+    if base_mmhr == 0.0 and is_trace_metar_wx(
+        wx_str,
+        visibility_km=visibility_km,
+        gauge_zero=gauge_zero,
+        maintenance_flag=maintenance_flag,
+        dp_spread_c=dp_spread_c,
+    ):
+        trace_mmhr = (
+            0.05
+            if (maintenance_flag or (dp_spread_c is not None and dp_spread_c >= 4.0))
+            else (0.10 if any(k in joined for k in ("SN", "SG", "GS", "DZ")) else 0.15)
+        )
+
     if "TS" in joined:
         if "+" in joined or "GR" in joined or "SQ" in joined:
             return (WeatherCondition.SEVERE_THUNDERSTORM, 96, max(base_mmhr, 9.5))
@@ -144,22 +210,29 @@ def parse_metar_wx(
         if "+" in joined:
             return (WeatherCondition.SNOW, 75, max(base_mmhr, 3.0))
         if "-" in joined:
-            return (WeatherCondition.SNOW, 71, max(base_mmhr, 0.8))
-        return (WeatherCondition.SNOW, 73, max(base_mmhr, 1.8))
+            if trace_mmhr is not None:
+                return (WeatherCondition.SNOW, 71, trace_mmhr)
+            vis_snow_floor = (
+                0.8
+                if (visibility_km is None or float(visibility_km) <= 5.0)
+                else (0.45 if float(visibility_km) < 11.0 else 0.25)
+            )
+            return (WeatherCondition.SNOW, 71, max(base_mmhr, vis_snow_floor))
+        return (WeatherCondition.SNOW, 73, trace_mmhr if trace_mmhr is not None else max(base_mmhr, 1.8))
 
     if any(k in joined for k in ("RA", "SH", "UP")):
         if "+" in joined:
             return (WeatherCondition.HEAVY_RAIN, 65, max(base_mmhr, 7.5))
         if "-" in joined:
-            return (WeatherCondition.RAIN, 61, max(base_mmhr, 1.1))
-        return (WeatherCondition.RAIN, 63, max(base_mmhr, 2.8))
+            return (WeatherCondition.RAIN, 61, trace_mmhr if trace_mmhr is not None else max(base_mmhr, 1.1))
+        return (WeatherCondition.RAIN, 63, trace_mmhr if trace_mmhr is not None else max(base_mmhr, 2.8))
 
     if "DZ" in joined:
         if "+" in joined:
             return (WeatherCondition.DRIZZLE, 55, max(base_mmhr, 1.0))
         if "-" in joined:
-            return (WeatherCondition.DRIZZLE, 51, max(base_mmhr, 0.45))
-        return (WeatherCondition.DRIZZLE, 53, max(base_mmhr, 0.7))
+            return (WeatherCondition.DRIZZLE, 51, trace_mmhr if trace_mmhr is not None else max(base_mmhr, 0.45))
+        return (WeatherCondition.DRIZZLE, 53, trace_mmhr if trace_mmhr is not None else max(base_mmhr, 0.7))
 
     if "FG" in joined:
         return (WeatherCondition.FOGGY, 45, 0.0)
@@ -539,6 +612,11 @@ class HyperlocalStationService:
             "wx_wmo": active_wx_station["wx_wmo"] if active_wx_station else None,
             "precip_mmhr": active_wx_station["precip_mmhr"] if active_wx_station else 0.0,
             "wx_station_dist_km": active_wx_station["dist_km"] if active_wx_station else None,
+            "wx_is_trace": bool(active_wx_station.get("wx_is_trace", False)) if active_wx_station else False,
+            "wx_maintenance_flag": bool(active_wx_station.get("wx_maintenance_flag", False)) if active_wx_station else False,
+            "wx_gauge_zero": bool(active_wx_station.get("wx_gauge_zero", False)) if active_wx_station else False,
+            "wx_visibility_km": active_wx_station.get("visibility_km") if active_wx_station else None,
+            "wx_dp_spread_c": active_wx_station.get("wx_dp_spread_c") if active_wx_station else None,
             "has_precip_gauge": any(
                 c.get("has_precip_gauge", False)
                 for c in valid_for_blend
@@ -628,7 +706,30 @@ class HyperlocalStationService:
                 wx_str_nws = "-DZ"
             elif "fog" in text_desc:
                 wx_str_nws = "FG"
-            wx_cond, wx_wmo, wx_mmhr = parse_metar_wx(wx_str_nws, precip_in_nws)
+            visib_km_nws = round(float(vis_m) / 1000.0, 1) if vis_m is not None else None
+            maintenance_flag_nws = bool(str(raw_metar).rstrip().endswith("$"))
+            gauge_zero_nws = bool(
+                (precip_val is not None and float(precip_val) < 0.254)
+                or (" P0000" in str(raw_metar))
+            )
+            dp_spread_nws = (
+                round(raw_temp_c - float(dewp_val), 2) if dewp_val is not None else None
+            )
+            wx_cond, wx_wmo, wx_mmhr = parse_metar_wx(
+                wx_str_nws,
+                precip_in_nws,
+                visibility_km=visib_km_nws,
+                gauge_zero=gauge_zero_nws,
+                maintenance_flag=maintenance_flag_nws,
+                dp_spread_c=dp_spread_nws,
+            )
+            wx_is_trace_nws = is_trace_metar_wx(
+                wx_str_nws,
+                visibility_km=visib_km_nws,
+                gauge_zero=gauge_zero_nws,
+                maintenance_flag=maintenance_flag_nws,
+                dp_spread_c=dp_spread_nws,
+            )
             sky_pct_nws = parse_metar_sky_cover(
                 clouds=obs_props.get("cloudLayers"),
                 raw_metar=raw_metar,
@@ -650,11 +751,15 @@ class HyperlocalStationService:
                 "gust_kmh": round(float(wgst_val), 1) if wgst_val is not None else None,
                 "wind_dir": _parse_wind_dir(wdir_val) if settings.zus_accuracy_v2 else (int(wdir_val) if wdir_val is not None else 0),
                 "pressure_hpa": round(float(slp_pa) / 100.0, 1) if slp_pa is not None else None,
-                "visibility_km": round(float(vis_m) / 1000.0, 1) if vis_m is not None else None,
+                "visibility_km": visib_km_nws,
                 "wx_string": wx_str_nws,
                 "wx_condition": wx_cond,
                 "wx_wmo": wx_wmo,
                 "precip_mmhr": wx_mmhr,
+                "wx_is_trace": wx_is_trace_nws,
+                "wx_maintenance_flag": maintenance_flag_nws,
+                "wx_gauge_zero": gauge_zero_nws,
+                "wx_dp_spread_c": dp_spread_nws,
                 "has_precip_gauge": precip_val is not None,
                 "sky_cover_pct": sky_pct_nws,
                 "obs_age_min": round(max(0.0, age_min), 1),
@@ -777,9 +882,31 @@ class HyperlocalStationService:
                             visib_km = parse_metar_visib_km(m.get("visib"))
                             wx_str = m.get("wxString")
                             precip_in = m.get("precip")
+                            raw_ob = str(m.get("rawOb") or "")
+                            maintenance_flag = bool(raw_ob.rstrip().endswith("$"))
+                            gauge_zero = bool(
+                                (precip_in is not None and float(precip_in) < 0.01)
+                                or (" P0000" in raw_ob)
+                            )
+                            dp_spread_c = (
+                                round(float(temp) - float(dewp), 2)
+                                if (temp is not None and dewp is not None)
+                                else None
+                            )
                             wx_cond, wx_wmo, wx_mmhr = parse_metar_wx(
                                 str(wx_str) if wx_str else None,
                                 float(precip_in) if precip_in is not None else None,
+                                visibility_km=visib_km,
+                                gauge_zero=gauge_zero,
+                                maintenance_flag=maintenance_flag,
+                                dp_spread_c=dp_spread_c,
+                            )
+                            wx_is_trace = is_trace_metar_wx(
+                                str(wx_str) if wx_str else None,
+                                visibility_km=visib_km,
+                                gauge_zero=gauge_zero,
+                                maintenance_flag=maintenance_flag,
+                                dp_spread_c=dp_spread_c,
                             )
                             sky_pct = parse_metar_sky_cover(
                                 cover=m.get("cover"),
@@ -819,6 +946,10 @@ class HyperlocalStationService:
                                     "wx_condition": wx_cond,
                                     "wx_wmo": wx_wmo,
                                     "precip_mmhr": wx_mmhr,
+                                    "wx_is_trace": wx_is_trace,
+                                    "wx_maintenance_flag": maintenance_flag,
+                                    "wx_gauge_zero": gauge_zero,
+                                    "wx_dp_spread_c": dp_spread_c,
                                     "has_precip_gauge": precip_in is not None,
                                     "sky_cover_pct": sky_pct,
                                     "obs_age_min": round(max(0.0, age_min), 1),

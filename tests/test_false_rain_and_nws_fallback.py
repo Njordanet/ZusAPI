@@ -1,12 +1,16 @@
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from unittest.mock import AsyncMock, MagicMock, patch
 
+import numpy as np
 import pytest
 
 from app.models.weather import RadarLocalTelemetry, WeatherCondition
+from app.services.doppler_service import DopplerGridFrame, DopplerRadarService
+from app.services.station_service import is_trace_metar_wx, parse_metar_wx
 from app.services.weather_provider import (
     WeatherProviderService,
     _estimate_solar_uv,
+    _is_station_wx_confirmed_for_point,
     _nws_short_forecast_to_wmo,
     _reconcile_dry_radar_wmo,
 )
@@ -462,3 +466,297 @@ async def test_nws_fallback_recovers_when_forecast_hourly_returns_404():
     assert len(hourly_calls) == 2
     assert wx.current.condition == WeatherCondition.CLEAR
     assert wx.hourly[0].precipitationChance == 5
+
+
+def test_parse_metar_wx_handles_aviationweather_trace_0005_and_fmh1_visibility():
+    # KARB: AviationWeather 0.005 trace sentinel with 12.9 km vis, maintenance flag, wide dp_spread
+    assert (
+        is_trace_metar_wx(
+            "-SN",
+            visibility_km=12.9,
+            gauge_zero=True,
+            maintenance_flag=True,
+            dp_spread_c=6.1,
+        )
+        is True
+    )
+    assert parse_metar_wx(
+        "-SN",
+        0.005,
+        visibility_km=12.9,
+        gauge_zero=True,
+        maintenance_flag=True,
+        dp_spread_c=6.1,
+    ) == (WeatherCondition.SNOW, 71, 0.05)
+
+    # KYIP: real light snow with trace gauge and low visibility (2.4 km)
+    assert (
+        is_trace_metar_wx(
+            "-SN BR",
+            visibility_km=2.4,
+            gauge_zero=True,
+            dp_spread_c=1.2,
+        )
+        is False
+    )
+    assert parse_metar_wx(
+        "-SN BR",
+        0.005,
+        visibility_km=2.4,
+        gauge_zero=True,
+        dp_spread_c=1.2,
+    ) == (WeatherCondition.SNOW, 71, 0.8)
+
+    # KDTW: measurable 0.01 in light snow with 6.4 km visibility -> 0.45 mm/hr vis floor
+    assert (
+        is_trace_metar_wx(
+            "-SN BR",
+            visibility_km=6.4,
+            gauge_zero=False,
+            dp_spread_c=0.6,
+        )
+        is False
+    )
+    assert parse_metar_wx(
+        "-SN BR",
+        0.01,
+        visibility_km=6.4,
+        gauge_zero=False,
+        dp_spread_c=0.6,
+    ) == (WeatherCondition.SNOW, 71, 0.45)
+
+
+def test_station_wx_confirmation_balances_sharp_edges_and_shallow_subbeam_snow():
+    dry_band_nearby = RadarLocalTelemetry(
+        inConusGrid=True,
+        currentDbz=0.0,
+        maxDbzNearby=28.5,
+        nearestEchoKm=5.4,
+        precipRateMmHr=0.0,
+        minuteRates60m=[0.0] * 13,
+        minuteByMinuteRates=[0.0] * 61,
+    )
+
+    # Rejects KARB at 6.72 km (48103) when radar sees nearby band (> 4.5 km)
+    assert (
+        _is_station_wx_confirmed_for_point(
+            {
+                "wx_condition": WeatherCondition.SNOW,
+                "wx_station_dist_km": 6.72,
+                "wx_is_trace": False,
+                "wx_gauge_zero": False,
+                "wx_visibility_km": 6.4,
+                "wx_dp_spread_c": 1.0,
+            },
+            dry_band_nearby,
+        )
+        is False
+    )
+
+    # Rejects Dexter at 17.65 km (> 15.0 km) even without nearby radar band
+    dry_no_band = RadarLocalTelemetry(
+        inConusGrid=True,
+        currentDbz=0.0,
+        maxDbzNearby=0.0,
+        nearestEchoKm=None,
+        precipRateMmHr=0.0,
+        minuteRates60m=[0.0] * 13,
+        minuteByMinuteRates=[0.0] * 61,
+    )
+    assert (
+        _is_station_wx_confirmed_for_point(
+            {
+                "wx_condition": WeatherCondition.SNOW,
+                "wx_station_dist_km": 17.65,
+                "wx_is_trace": False,
+                "wx_gauge_zero": False,
+                "wx_visibility_km": 4.0,
+                "wx_dp_spread_c": 1.0,
+            },
+            dry_no_band,
+        )
+        is False
+    )
+
+    # Rejects 0.52 km trace report
+    assert (
+        _is_station_wx_confirmed_for_point(
+            {
+                "wx_condition": WeatherCondition.SNOW,
+                "wx_station_dist_km": 0.52,
+                "wx_is_trace": True,
+                "wx_gauge_zero": True,
+                "wx_visibility_km": 12.9,
+                "wx_dp_spread_c": 6.1,
+            },
+            dry_band_nearby,
+        )
+        is False
+    )
+
+    # Preserves KDTW (2.78 km, vis=6.4 km, gauge_zero=False, dp_spread=0.6, nearestEchoKm=2.2)
+    dry_kdtw_radar = RadarLocalTelemetry(
+        inConusGrid=True,
+        currentDbz=0.0,
+        maxDbzNearby=28.5,
+        nearestEchoKm=2.2,
+        precipRateMmHr=0.0,
+        minuteRates60m=[0.0] * 13,
+        minuteByMinuteRates=[0.0] * 61,
+    )
+    assert (
+        _is_station_wx_confirmed_for_point(
+            {
+                "wx_condition": WeatherCondition.SNOW,
+                "wx_station_dist_km": 2.78,
+                "wx_is_trace": False,
+                "wx_gauge_zero": False,
+                "wx_visibility_km": 6.4,
+                "wx_dp_spread_c": 0.6,
+            },
+            dry_kdtw_radar,
+        )
+        is True
+    )
+
+    # Preserves genuine shallow sub-beam snow (8.0 km, vis=2.4 km, gauge_zero=True, dp_spread=1.0, no radar band)
+    assert (
+        _is_station_wx_confirmed_for_point(
+            {
+                "wx_condition": WeatherCondition.SNOW,
+                "wx_station_dist_km": 8.0,
+                "wx_is_trace": False,
+                "wx_gauge_zero": True,
+                "wx_visibility_km": 2.4,
+                "wx_dp_spread_c": 1.0,
+            },
+            dry_no_band,
+        )
+        is True
+    )
+
+    # Preserves synthetic dicts with only wx_condition
+    assert (
+        _is_station_wx_confirmed_for_point(
+            {"wx_condition": WeatherCondition.RAIN},
+            dry_band_nearby,
+        )
+        is True
+    )
+
+
+def test_build_nowcast_blocks_unconfirmed_station_and_zero_prob_nwp_leakage():
+    svc = WeatherProviderService()
+    now_utc = datetime.now(timezone.utc)
+    m15_times = [
+        (now_utc + timedelta(minutes=15 * i)).strftime("%Y-%m-%dT%H:%M")
+        for i in range(6)
+    ]
+    raw_data = {
+        "minutely_15": {
+            "time": m15_times,
+            "precipitation": [0.375] * 6,  # 0.375 mm/15m = 1.5 mm/hr
+        }
+    }
+
+    dry_doppler = RadarLocalTelemetry(
+        inConusGrid=True,
+        currentDbz=0.0,
+        maxDbzNearby=28.5,
+        nearestEchoKm=5.4,
+        precipRateMmHr=0.0,
+        stormMotionCompass="ENE",
+        minuteRates60m=[0.0] * 13,
+        minuteByMinuteRates=[0.0] * 61,
+        minuteProbabilities60m=[0.0] * 61,
+        minutePrecipTypes60m=["none"] * 61,
+    )
+    karb_station = {
+        "wx_condition": WeatherCondition.SNOW,
+        "wx_wmo": 71,
+        "precip_mmhr": 0.8,
+        "wx_station_dist_km": 6.72,
+        "wx_is_trace": True,
+        "wx_maintenance_flag": True,
+        "wx_gauge_zero": True,
+        "wx_visibility_km": 12.9,
+        "wx_dp_spread_c": 6.1,
+    }
+
+    summary = svc._build_nowcast(
+        raw_data=raw_data,
+        doppler=dry_doppler,
+        station_composite=karb_station,
+        precip_type="snow",
+    )
+    assert all(r == 0.0 for r in dry_doppler.minuteByMinuteRates)
+    assert "Dry overhead" in summary.summaryText
+    assert dry_doppler.currentDbz == 0.0
+
+    reconciled_wmo, reconciled_cond = _reconcile_dry_radar_wmo(
+        wmo_code=71,
+        doppler_telemetry=dry_doppler,
+        station_composite=karb_station,
+        precip_intensity_mmhr=0.0,
+        cloud_cover=90.0,
+        is_nws_fallback=False,
+    )
+    assert reconciled_wmo == 3
+    assert reconciled_cond == WeatherCondition.OVERCAST
+
+    # Approaching real band: t=0..8 dry, t=15..60 wet 85% / 1.5 mm/hr / snow
+    rates_61 = [0.0] * 15 + [1.5] * 46
+    probs_61 = [0.0] * 15 + [0.85] * 46
+    types_61 = ["none"] * 15 + ["snow"] * 46
+    approaching_doppler = RadarLocalTelemetry(
+        inConusGrid=True,
+        currentDbz=0.0,
+        maxDbzNearby=28.5,
+        nearestEchoKm=8.0,
+        precipRateMmHr=0.0,
+        stormMotionCompass="ENE",
+        minuteRates60m=[rates_61[t] for t in range(0, 61, 5)],
+        minuteByMinuteRates=rates_61,
+        minuteProbabilities60m=probs_61,
+        minutePrecipTypes60m=types_61,
+    )
+    approaching_summary = svc._build_nowcast(
+        raw_data=raw_data,
+        doppler=approaching_doppler,
+        station_composite=None,
+        precip_type="snow",
+    )
+    assert approaching_doppler.minuteByMinuteRates[0] == 0.0
+    assert all(r > 0.0 for r in approaching_doppler.minuteByMinuteRates[15:])
+    assert "starting in" in approaching_summary.summaryText.lower()
+
+
+@pytest.mark.asyncio
+async def test_doppler_snow_virga_caps_boost_without_slashing_real_snow():
+    svc = DopplerRadarService()
+    grid = np.zeros((svc.GRID_H, svc.GRID_W), dtype=np.uint8)
+    lat, lon = 42.28, -83.74
+    row = int(round((svc.LAT_MAX - lat) / svc.STEP_DEG - 0.5))
+    col = int(round((lon - svc.LON_MIN) / svc.STEP_DEG - 0.5))
+    grid[max(0, row - 3) : min(svc.GRID_H, row + 4), max(0, col - 3) : min(svc.GRID_W, col + 4)] = 115
+
+    svc._frames["live"] = DopplerGridFrame(
+        frame_id="live",
+        dt=datetime.now(timezone.utc),
+        label="Live",
+        offset_minutes=0,
+        is_future=False,
+        grid=grid,
+        raw_bytes=grid.nbytes,
+    )
+
+    res = await svc.get_point_telemetry(
+        lat=lat,
+        lon=lon,
+        temp_c=2.1,
+        dewpoint_c=-2.8,
+        station_wet=False,
+        radar_zr_factor=1.226,
+        precip_type="snow",
+    )
+    assert res.virgaFactor == 1.0
