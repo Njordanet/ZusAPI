@@ -104,6 +104,9 @@ class WeatherAlertModel(BaseModel):
     senderName: Optional[str] = None
     areaDesc: Optional[str] = None
     effective: Optional[str] = None
+    onset: Optional[str] = None
+    ends: Optional[str] = None
+    bulletinExpires: Optional[str] = None
     expires: Optional[str] = None
     url: Optional[str] = None
 

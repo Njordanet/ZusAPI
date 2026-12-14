@@ -1191,7 +1191,10 @@ class WeatherProviderService:
                             senderName=props.get("senderName"),
                             areaDesc=props.get("areaDesc"),
                             effective=props.get("effective") or props.get("onset") or props.get("sent"),
-                            expires=props.get("expires") or props.get("ends"),
+                            onset=props.get("onset"),
+                            ends=props.get("ends"),
+                            bulletinExpires=props.get("expires"),
+                            expires=props.get("ends") or props.get("expires"),
                             url=f"https://forecast.weather.gov/MapClick.php?lat={lat:.4f}&lon={lon:.4f}",
                         )
                     )

@@ -530,7 +530,7 @@ async def _build_darksky_payload(
                 "title": a.event,
                 "severity": a.severity.lower(),
                 "time": now_ts,
-                "expires": _parse_iso_to_ts(a.expires, now_ts + 7200),
+                "expires": _parse_iso_to_ts(a.ends or a.expires, now_ts + 7200),
                 "description": a.description or a.headline,
                 "uri": a.url or "https://www.weather.gov",
             }
@@ -966,7 +966,7 @@ async def get_owm_onecall_standard(
                 "sender_name": "NWS / ZüsAPI",
                 "event": a.event,
                 "start": now_ts,
-                "end": _parse_iso_to_ts(a.expires, now_ts + 7200),
+                "end": _parse_iso_to_ts(a.ends or a.expires, now_ts + 7200),
                 "description": a.description or a.headline,
                 "tags": [a.severity],
             }
