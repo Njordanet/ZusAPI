@@ -1,9 +1,12 @@
 import asyncio
+import hashlib
+import json
 import logging
 import math
 import re
 import sqlite3
 import time
+import uuid
 from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Set, Tuple
@@ -21,6 +24,15 @@ from app.models.weather import WeatherAlertModel
 from app.services.db import db_manager
 from app.services.doppler_service import doppler_service
 from app.services.http_client import http_pool
+from app.services.live_activity_push import (
+    APNS_MAX_PAYLOAD_BYTES,
+    APNS_PROD_HOST,
+    APNS_SANDBOX_HOST,
+    INVALID_TOKEN_REASONS,
+    ApnsLiveActivityClient,
+    ApnsSendResult,
+    _redact_token,
+)
 from app.services.station_service import station_service
 from app.services.weather_provider import weather_service
 
@@ -31,6 +43,12 @@ COOLDOWN_SECONDS = 90 * 60
 
 # 12-hour cooldown window for ambient alerts (freeze, AQI, wind)
 AMBIENT_COOLDOWN_SECONDS = 12 * 3600
+
+# Minimum interval (seconds) between cold-cell Tier C weather fetches per 0.05° cell
+AMBIENT_REFRESH_INTERVAL = 3600
+
+# Max concurrent direct APNs HTTP/2 alert requests
+APNS_CONCURRENCY_LIMIT = 25
 
 # Max age (seconds) for cached WeatherResponse reused by push worker
 PUSH_WEATHER_CACHE_MAX_AGE_SECONDS = 30 * 60
@@ -72,6 +90,138 @@ def _is_valid_expo_token(tok: Any) -> bool:
         and isinstance(tok, str)
         and (tok.startswith("ExponentPushToken[") or tok.startswith("ExpoPushToken["))
     )
+
+
+def _is_valid_apns_token(tok: Any) -> bool:
+    return bool(tok and isinstance(tok, str) and tok.strip())
+
+
+def _build_collapse_id(prefix: str, suffix: str) -> str:
+    candidate = f"{prefix}-{suffix}"
+    if len(candidate.encode("utf-8")) <= 64:
+        return candidate
+    digest = hashlib.sha256(suffix.encode("utf-8")).hexdigest()[:40]
+    return f"{prefix}-{digest}"[:64]
+
+
+class ApnsAlertClient(ApnsLiveActivityClient):
+    """Direct APNs HTTP/2 alert sender reusing .p8 ES256 JWT config from ApnsLiveActivityClient."""
+
+    def resolve_host(self, apns_environment: Optional[str] = None) -> str:
+        env = (apns_environment or "").strip().lower()
+        if env == "sandbox":
+            return APNS_SANDBOX_HOST
+        if env == "production":
+            return APNS_PROD_HOST
+        return self.host
+
+    @staticmethod
+    def serialize_alert_payload(payload: Dict[str, Any], max_bytes: int = APNS_MAX_PAYLOAD_BYTES) -> bytes:
+        raw = json.dumps(payload, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
+        if len(raw) <= max_bytes:
+            return raw
+
+        working = json.loads(json.dumps(payload))
+        aps = working.get("aps") or {}
+        alert = aps.get("alert")
+        if isinstance(alert, dict) and isinstance(alert.get("body"), str):
+            alert["body"] = alert["body"][:120].rstrip() + "…"
+            raw = json.dumps(working, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
+        return raw
+
+    async def send_alert(
+        self,
+        device_token: str,
+        payload: Dict[str, Any],
+        *,
+        priority: int = 10,
+        expiration: Optional[int] = None,
+        collapse_id: Optional[str] = None,
+        apns_environment: Optional[str] = None,
+    ) -> ApnsSendResult:
+        if not self.is_configured():
+            return ApnsSendResult(ok=False, status_code=0, reason="APNsNotConfigured")
+
+        body_bytes = self.serialize_alert_payload(payload)
+        if len(body_bytes) > APNS_MAX_PAYLOAD_BYTES:
+            logger.warning(
+                "APNs alert payload exceeded %d bytes (%d bytes) for token %s",
+                APNS_MAX_PAYLOAD_BYTES,
+                len(body_bytes),
+                _redact_token(device_token),
+            )
+            return ApnsSendResult(
+                ok=False,
+                status_code=0,
+                reason="PayloadTooLarge",
+                payload_bytes=len(body_bytes),
+            )
+
+        jwt_token = self.get_auth_jwt()
+        host = self.resolve_host(apns_environment)
+        url = f"{host}/3/device/{device_token}"
+        headers: Dict[str, str] = {
+            "authorization": f"bearer {jwt_token}",
+            "apns-push-type": "alert",
+            "apns-topic": self.bundle_id,
+            "apns-priority": str(priority),
+            "apns-id": str(uuid.uuid4()),
+            "content-type": "application/json",
+        }
+        if expiration is not None:
+            headers["apns-expiration"] = str(int(expiration))
+        if collapse_id:
+            headers["apns-collapse-id"] = collapse_id[:64]
+
+        client = await self._get_client()
+        t0 = time.monotonic()
+        try:
+            resp = await client.post(url, content=body_bytes, headers=headers)
+        except Exception as exc:
+            elapsed_ms = (time.monotonic() - t0) * 1000.0
+            logger.warning(
+                "APNs alert error token=%s err=%s: %r (%.0fms)",
+                _redact_token(device_token),
+                type(exc).__name__,
+                exc,
+                elapsed_ms,
+            )
+            if self._transport is None:
+                await self.aclose()
+            return ApnsSendResult(
+                ok=False,
+                status_code=0,
+                reason=type(exc).__name__,
+                payload_bytes=len(body_bytes),
+            )
+
+        elapsed_ms = (time.monotonic() - t0) * 1000.0
+        reason: Optional[str] = None
+        if resp.status_code != 200:
+            try:
+                reason = resp.json().get("reason")
+            except Exception:
+                reason = resp.text[:120] if resp.text else None
+
+        invalid = resp.status_code == 410 or (reason in INVALID_TOKEN_REASONS)
+        if resp.status_code == 200:
+            return ApnsSendResult(ok=True, status_code=200, payload_bytes=len(body_bytes))
+
+        logger.warning(
+            "APNs alert status=%d reason=%s token=%s invalid=%s (%.0fms)",
+            resp.status_code,
+            reason,
+            _redact_token(device_token),
+            invalid,
+            elapsed_ms,
+        )
+        return ApnsSendResult(
+            ok=False,
+            status_code=resp.status_code,
+            reason=reason,
+            invalid_token=invalid,
+            payload_bytes=len(body_bytes),
+        )
 
 
 def _format_alert_notification_body(alert: WeatherAlertModel, max_len: int = 180) -> str:
@@ -276,6 +426,11 @@ def _build_briefing_message(
         "data": msg_data,
         "device_id": dev_id,
         "is_severe": False,
+        "apns_device_token": sub.get("apns_device_token"),
+        "apns_environment": sub.get("apns_environment"),
+        "apns_priority": 5,
+        "apns_expiration": None,
+        "apns_collapse_id": _build_collapse_id("briefing", due_date),
     }
 
 
@@ -430,6 +585,8 @@ class PushWorker:
         self._sqlite_lock = threading_lock = None  # thread-safety handled per connection
         self._cell_alerts_cache: Dict[Tuple[float, float], Tuple[float, List[WeatherAlertModel]]] = {}
         self._cell_alert_cache_ttl = 300.0  # 5 minutes
+        self._apns_client = ApnsAlertClient()
+        self._last_ambient_fetch: Dict[Tuple[float, float], float] = {}
 
         # Diagnostic counters
         self._last_run_at: Optional[str] = None
@@ -469,6 +626,9 @@ class PushWorker:
                 CREATE TABLE IF NOT EXISTS push_subscriptions (
                     device_id TEXT PRIMARY KEY,
                     expo_push_token TEXT,
+                    apns_device_token TEXT,
+                    apns_environment TEXT,
+                    platform TEXT,
                     lat REAL NOT NULL,
                     lon REAL NOT NULL,
                     cell_lat REAL NOT NULL,
@@ -513,6 +673,9 @@ class PushWorker:
                 ("freeze_alert_enabled", "INTEGER NOT NULL DEFAULT 1"),
                 ("aqi_alert_enabled", "INTEGER NOT NULL DEFAULT 1"),
                 ("wind_alert_threshold_mph", "INTEGER NOT NULL DEFAULT 35"),
+                ("apns_device_token", "TEXT"),
+                ("apns_environment", "TEXT"),
+                ("platform", "TEXT"),
             ]
             for col_name, col_def in subscription_columns_to_add:
                 if col_name not in existing_cols:
@@ -592,6 +755,7 @@ class PushWorker:
         """
         cell_lat, cell_lon = quantize_cell(req.lat, req.lon)
         now_iso = datetime.now(timezone.utc).isoformat()
+        apns_token = req.apns_device_token.strip() if _is_valid_apns_token(req.apns_device_token) else None
 
         def _do_upsert():
             with self._get_connection() as conn:
@@ -603,7 +767,8 @@ class PushWorker:
                 conn.execute(
                     """
                     INSERT INTO push_subscriptions (
-                        device_id, expo_push_token, lat, lon, cell_lat, cell_lon, timezone,
+                        device_id, expo_push_token, apns_device_token, apns_environment, platform,
+                        lat, lon, cell_lat, cell_lon, timezone,
                         notifications_enabled, dnd_enabled, dnd_start_time, dnd_end_time,
                         dnd_severe_breakthrough, precip_alerts_enabled, precip_sensitivity,
                         severe_alerts_enabled, city, temp_unit, wind_unit,
@@ -611,9 +776,12 @@ class PushWorker:
                         evening_outlook_enabled, evening_outlook_time,
                         freeze_alert_enabled, aqi_alert_enabled, wind_alert_threshold_mph,
                         updated_at
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                     ON CONFLICT(device_id) DO UPDATE SET
                         expo_push_token = excluded.expo_push_token,
+                        apns_device_token = excluded.apns_device_token,
+                        apns_environment = excluded.apns_environment,
+                        platform = excluded.platform,
                         lat = excluded.lat,
                         lon = excluded.lon,
                         cell_lat = excluded.cell_lat,
@@ -642,6 +810,9 @@ class PushWorker:
                     (
                         req.device_id,
                         req.expo_push_token,
+                        apns_token,
+                        req.apns_environment,
+                        req.platform,
                         req.lat,
                         req.lon,
                         cell_lat,
@@ -688,6 +859,7 @@ class PushWorker:
         return PushSubscriptionResponse(
             device_id=req.device_id,
             expo_push_token=req.expo_push_token,
+            has_apns_token=bool(apns_token),
             lat=req.lat,
             lon=req.lon,
             cell_lat=cell_lat,
@@ -711,7 +883,10 @@ class PushWorker:
             freeze_alert_enabled=req.freeze_alert_enabled,
             aqi_alert_enabled=req.aqi_alert_enabled,
             wind_alert_threshold_mph=req.wind_alert_threshold_mph,
-            server_briefings_supported=_is_valid_expo_token(req.expo_push_token),
+            server_briefings_supported=(
+                _is_valid_expo_token(req.expo_push_token)
+                or (bool(apns_token) and self._apns_client.is_configured())
+            ),
             updated_at=now_iso,
         )
 
@@ -801,7 +976,11 @@ class PushWorker:
                 row_active = conn.execute(
                     """
                     SELECT COUNT(*) AS c FROM push_subscriptions
-                    WHERE notifications_enabled = 1 AND expo_push_token IS NOT NULL AND expo_push_token != ''
+                    WHERE notifications_enabled = 1
+                      AND (
+                        (expo_push_token IS NOT NULL AND expo_push_token != '')
+                        OR (apns_device_token IS NOT NULL AND apns_device_token != '')
+                      )
                     """
                 ).fetchone()
                 active = row_active["c"] if row_active else 0
@@ -872,7 +1051,8 @@ class PushWorker:
                 with self._get_connection() as conn:
                     subs = conn.execute(
                         """
-                        SELECT device_id, expo_push_token, lat, lon, cell_lat, cell_lon,
+                        SELECT device_id, expo_push_token, apns_device_token, apns_environment, platform,
+                               lat, lon, cell_lat, cell_lon,
                                timezone, notifications_enabled, dnd_enabled, dnd_start_time,
                                dnd_end_time, dnd_severe_breakthrough, precip_alerts_enabled,
                                precip_sensitivity, severe_alerts_enabled,
@@ -882,8 +1062,13 @@ class PushWorker:
                                freeze_alert_enabled, aqi_alert_enabled, wind_alert_threshold_mph
                         FROM push_subscriptions
                         WHERE notifications_enabled = 1
-                          AND expo_push_token IS NOT NULL
-                          AND (expo_push_token LIKE 'ExponentPushToken[%' OR expo_push_token LIKE 'ExpoPushToken[%')
+                          AND (
+                            (apns_device_token IS NOT NULL AND apns_device_token != '')
+                            OR (
+                              expo_push_token IS NOT NULL
+                              AND (expo_push_token LIKE 'ExponentPushToken[%' OR expo_push_token LIKE 'ExpoPushToken[%')
+                            )
+                          )
                         """
                     ).fetchall()
 
@@ -970,6 +1155,13 @@ class PushWorker:
 
             client = http_pool.get_client()
             now_iso = now_utc.isoformat()
+            now_epoch = now_utc.timestamp()
+
+            # Prune expired Tier C cold-cell fetch timestamps (> 60 minutes)
+            self._last_ambient_fetch = {
+                k: ts for k, ts in self._last_ambient_fetch.items()
+                if (now_epoch - ts) < AMBIENT_REFRESH_INTERVAL
+            }
 
             # 2. Iterate each unique cell (O(1) Doppler evaluation per cell)
             for (cell_lat, cell_lon), sub_list in cells.items():
@@ -1166,6 +1358,11 @@ class PushWorker:
                                 "is_severe": False,
                                 "dedup_kind": "precip",
                                 "dedup_key": dev_id,
+                                "apns_device_token": sub.get("apns_device_token"),
+                                "apns_environment": sub.get("apns_environment"),
+                                "apns_priority": 10,
+                                "apns_expiration": int(now_epoch) + 1800,
+                                "apns_collapse_id": _build_collapse_id("precip", cell_key),
                             })
                             dev_history_map[dev_id] = now_iso
 
@@ -1195,8 +1392,8 @@ class PushWorker:
                             suppressed_dnd += 1
                             continue
 
-                        # Determine interruption level
-                        interruption_level = "critical" if alert.severity == "Extreme" else "time-sensitive"
+                        # Determine interruption level (time-sensitive for both Severe and Extreme)
+                        interruption_level = "time-sensitive"
                         token = sub.get("expo_push_token")
 
                         messages_to_dispatch.append({
@@ -1220,6 +1417,11 @@ class PushWorker:
                             "is_severe": True,
                             "dedup_kind": "nws",
                             "dedup_key": dedup_key,
+                            "apns_device_token": sub.get("apns_device_token"),
+                            "apns_environment": sub.get("apns_environment"),
+                            "apns_priority": 10,
+                            "apns_expiration": int(now_epoch) + 3600,
+                            "apns_collapse_id": _build_collapse_id("alert", str(alert.id)),
                         })
                         dispatched_nws_set.add(dedup_key)
 
@@ -1282,6 +1484,7 @@ class PushWorker:
 
                     if wx is not None:
                         cell_wx = wx
+                        self._last_ambient_fetch[(cell_lat, cell_lon)] = now_epoch
                         for sub, b_type, due_date in cell_due_briefings:
                             dev_id = sub["device_id"]
                             msg = _build_briefing_message(wx, sub, b_type, due_date, cell_lat, cell_lon)
@@ -1293,16 +1496,37 @@ class PushWorker:
 
                 # -------------------------------------------------------------
                 # Tier C: Ambient Alerts (Freeze, Air Quality, High Wind)
-                # Uses only cached (<30m) or briefing-resolved WeatherResponse.
+                # Uses cached (<30m), briefing-resolved, or 60-min cold-cell WeatherResponse.
                 # -------------------------------------------------------------
-                if settings.zus_accuracy_v3 and cell_wx is not None and getattr(cell_wx, "current", None) is not None:
+                if settings.zus_accuracy_v3:
                     has_ambient_interest = any(
                         bool(s.get("freeze_alert_enabled", 1))
                         or bool(s.get("aqi_alert_enabled", 1))
                         or (int(s["wind_alert_threshold_mph"]) if s.get("wind_alert_threshold_mph") is not None else 35) > 0
                         for s in sub_list
                     )
-                    if has_ambient_interest:
+                    if has_ambient_interest and cell_wx is None:
+                        last_fetch_ts = self._last_ambient_fetch.get((cell_lat, cell_lon))
+                        can_refresh_cold_cell = (
+                            last_fetch_ts is None
+                            or (now_epoch - last_fetch_ts) >= AMBIENT_REFRESH_INTERVAL
+                        )
+                        if can_refresh_cold_cell and not weather_service.is_open_meteo_cooling_down():
+                            self._last_ambient_fetch[(cell_lat, cell_lon)] = now_epoch
+                            cell_city = sub_list[0].get("city") or "Current Location"
+                            req_lat = round(sum(float(s["lat"]) for s in sub_list) / len(sub_list), 4)
+                            req_lon = round(sum(float(s["lon"]) for s in sub_list) / len(sub_list), 4)
+                            try:
+                                cell_wx = await weather_service.get_forecast(
+                                    latitude=req_lat,
+                                    longitude=req_lon,
+                                    city_name=cell_city,
+                                )
+                            except Exception as e:
+                                logger.warning(f"Failed cold-cell Tier C forecast for ({req_lat}, {req_lon}): {e}")
+                                cell_wx = None
+
+                    if has_ambient_interest and cell_wx is not None and getattr(cell_wx, "current", None) is not None:
                         cur_wx = cell_wx.current
                         next_12h_temps = [
                             float(h.temperature)
@@ -1336,6 +1560,10 @@ class PushWorker:
                             token = sub.get("expo_push_token")
                             tz_name = sub.get("timezone") or "UTC"
                             city_label = sub.get("city") or "Current Location"
+                            try:
+                                local_date = now_utc.astimezone(ZoneInfo(tz_name)).strftime("%Y-%m-%d")
+                            except Exception:
+                                local_date = now_utc.strftime("%Y-%m-%d")
                             in_dnd = bool(sub.get("dnd_enabled")) and is_in_dnd_window(
                                 now_utc,
                                 tz_name,
@@ -1375,6 +1603,11 @@ class PushWorker:
                                         "is_severe": False,
                                         "dedup_kind": "ambient",
                                         "dedup_key": (dev_id, "freeze"),
+                                        "apns_device_token": sub.get("apns_device_token"),
+                                        "apns_environment": sub.get("apns_environment"),
+                                        "apns_priority": 5,
+                                        "apns_expiration": None,
+                                        "apns_collapse_id": _build_collapse_id("ambient-freeze", local_date),
                                     })
                                     dispatched_ambient_map[(dev_id, "freeze")] = now_iso
 
@@ -1409,6 +1642,11 @@ class PushWorker:
                                         "is_severe": False,
                                         "dedup_kind": "ambient",
                                         "dedup_key": (dev_id, "aqi"),
+                                        "apns_device_token": sub.get("apns_device_token"),
+                                        "apns_environment": sub.get("apns_environment"),
+                                        "apns_priority": 5,
+                                        "apns_expiration": None,
+                                        "apns_collapse_id": _build_collapse_id("ambient-aqi", local_date),
                                     })
                                     dispatched_ambient_map[(dev_id, "aqi")] = now_iso
 
@@ -1449,6 +1687,11 @@ class PushWorker:
                                         "is_severe": False,
                                         "dedup_kind": "ambient",
                                         "dedup_key": (dev_id, "wind"),
+                                        "apns_device_token": sub.get("apns_device_token"),
+                                        "apns_environment": sub.get("apns_environment"),
+                                        "apns_priority": 5,
+                                        "apns_expiration": None,
+                                        "apns_collapse_id": _build_collapse_id("ambient-wind", local_date),
                                     })
                                     dispatched_ambient_map[(dev_id, "wind")] = now_iso
 
@@ -1473,15 +1716,20 @@ class PushWorker:
 
             await asyncio.to_thread(_persist_cell_states)
 
-            # 4. Batch Dispatch to Expo Push API in chunks of up to 100
+            # 4. Dual-transport dispatch: Direct APNs HTTP/2 preferred when configured, else Expo Push API
+            apns_msgs: List[Dict[str, Any]] = []
             real_expo_payloads: List[Dict[str, Any]] = []
-            payload_msgs: List[Dict[str, Any]] = []
-            non_payload_msgs: List[Dict[str, Any]] = []
+            expo_msgs: List[Dict[str, Any]] = []
+            apns_configured = self._apns_client.is_configured()
+
             for msg in messages_to_dispatch:
-                tok = msg.get("to")
-                if _is_valid_expo_token(tok):
+                apns_tok = msg.get("apns_device_token")
+                expo_tok = msg.get("to")
+                if apns_configured and _is_valid_apns_token(apns_tok):
+                    apns_msgs.append(msg)
+                elif _is_valid_expo_token(expo_tok):
                     payload = {
-                        "to": tok,
+                        "to": expo_tok,
                         "title": msg["title"],
                         "body": msg["body"],
                         "sound": msg["sound"],
@@ -1491,19 +1739,31 @@ class PushWorker:
                         "data": msg["data"],
                     }
                     real_expo_payloads.append(payload)
-                    payload_msgs.append(msg)
+                    expo_msgs.append(msg)
                 else:
-                    non_payload_msgs.append(msg)
+                    logger.warning(
+                        "Skipping push message for device_id=%s with no deliverable token",
+                        msg.get("device_id"),
+                    )
 
-            failed_indices: Set[int] = set()
+            apns_failed_indices: Set[int] = set()
+            if apns_msgs:
+                apns_res = await self._dispatch_apns_batch(apns_msgs)
+                if apns_res is not None:
+                    apns_failed_indices = set(apns_res)
+
+            expo_failed_indices: Set[int] = set()
             if real_expo_payloads:
                 dispatch_res = await self._dispatch_expo_batches(client, real_expo_payloads)
                 if dispatch_res is not None:
-                    failed_indices = set(dispatch_res)
+                    expo_failed_indices = set(dispatch_res)
 
-            delivered_msgs: List[Dict[str, Any]] = list(non_payload_msgs)
-            for idx, msg in enumerate(payload_msgs):
-                if idx not in failed_indices:
+            delivered_msgs: List[Dict[str, Any]] = []
+            for idx, msg in enumerate(apns_msgs):
+                if idx not in apns_failed_indices:
+                    delivered_msgs.append(msg)
+            for idx, msg in enumerate(expo_msgs):
+                if idx not in expo_failed_indices:
                     delivered_msgs.append(msg)
 
             dispatched_count = len(delivered_msgs)
@@ -1604,15 +1864,90 @@ class PushWorker:
                 "duration_ms": self._last_run_duration_ms,
             }
 
+    def _clear_invalid_apns_tokens(self, device_token_pairs: List[Tuple[str, str]]) -> None:
+        if not device_token_pairs:
+            return
+        with self._get_connection() as conn:
+            for dev_id, tok in device_token_pairs:
+                conn.execute(
+                    "UPDATE push_subscriptions SET apns_device_token = NULL WHERE device_id = ? AND apns_device_token = ?",
+                    (dev_id, tok),
+                )
+            conn.commit()
+
+    def _clear_invalid_expo_tokens(self, tokens: List[str]) -> None:
+        if not tokens:
+            return
+        with self._get_connection() as conn:
+            for tok in set(tokens):
+                conn.execute(
+                    "UPDATE push_subscriptions SET expo_push_token = NULL WHERE expo_push_token = ?",
+                    (tok,),
+                )
+            conn.commit()
+
+    async def _dispatch_apns_batch(self, messages: List[Dict[str, Any]]) -> Set[int]:
+        """
+        Dispatches alert payloads directly to APNs HTTP/2 with bounded concurrency.
+        Returns indices of failed messages; clears invalid APNs tokens on 410 / INVALID_TOKEN_REASONS.
+        """
+        failed_indices: Set[int] = set()
+        invalid_pairs: List[Tuple[str, str]] = []
+        sem = asyncio.Semaphore(APNS_CONCURRENCY_LIMIT)
+
+        async def _send_one(idx: int, msg: Dict[str, Any]) -> None:
+            token = str(msg.get("apns_device_token") or "").strip()
+            if not token:
+                failed_indices.add(idx)
+                return
+
+            extra_data = {
+                k: v for k, v in (msg.get("data") or {}).items() if k != "aps"
+            }
+            apns_payload: Dict[str, Any] = {
+                "aps": {
+                    "alert": {
+                        "title": msg["title"],
+                        "body": msg["body"],
+                    },
+                    "sound": msg.get("sound") or "default",
+                    "interruption-level": msg.get("interruptionLevel") or "active",
+                },
+                **extra_data,
+            }
+
+            async with sem:
+                res = await self._apns_client.send_alert(
+                    token,
+                    apns_payload,
+                    priority=int(msg.get("apns_priority") or 10),
+                    expiration=msg.get("apns_expiration"),
+                    collapse_id=msg.get("apns_collapse_id"),
+                    apns_environment=msg.get("apns_environment"),
+                )
+
+            if not res.ok:
+                failed_indices.add(idx)
+                if res.invalid_token and msg.get("device_id"):
+                    invalid_pairs.append((str(msg["device_id"]), token))
+
+        await asyncio.gather(*(_send_one(idx, m) for idx, m in enumerate(messages)))
+
+        if invalid_pairs:
+            await asyncio.to_thread(self._clear_invalid_apns_tokens, invalid_pairs)
+
+        return failed_indices
+
     async def _dispatch_expo_batches(
         self, client: httpx.AsyncClient, payloads: List[Dict[str, Any]]
     ) -> Set[int]:
         """
         Dispatches push payloads in batches of up to 100 to Expo Push API.
-        Returns the set of payload indices whose batch failed with HTTP >= 500, 429,
-        or a network exception so callers can retry safely without committing dedup.
+        Returns the set of payload indices whose batch or individual ticket failed
+        so callers can retry safely without committing dedup. Clears DeviceNotRegistered tokens.
         """
         failed_indices: Set[int] = set()
+        invalid_expo_tokens: List[str] = []
         expo_headers = {
             "Accept": "application/json",
             "Accept-Encoding": "gzip, deflate",
@@ -1640,16 +1975,46 @@ class PushWorker:
                         headers=expo_headers,
                         timeout=10.0,
                     )
-                if resp.status_code == 429 or resp.status_code >= 500:
+                if resp.status_code == 200:
+                    try:
+                        body = resp.json()
+                        tickets = body.get("data") if isinstance(body, dict) else None
+                        if isinstance(tickets, dict):
+                            tickets = [tickets]
+                        if not isinstance(tickets, list):
+                            logger.warning("Expo push batch HTTP 200 missing ticket list: %s", resp.text[:200])
+                            failed_indices.update(chunk_indices)
+                            continue
+                        for offset, payload_item in enumerate(chunk):
+                            idx = i + offset
+                            ticket = tickets[offset] if offset < len(tickets) else None
+                            if not isinstance(ticket, dict) or ticket.get("status") != "ok":
+                                failed_indices.add(idx)
+                                err_code = (
+                                    (ticket.get("details") or {}).get("error")
+                                    if isinstance(ticket, dict)
+                                    else None
+                                )
+                                if err_code == "DeviceNotRegistered" and payload_item.get("to"):
+                                    invalid_expo_tokens.append(str(payload_item["to"]))
+                    except Exception as parse_err:
+                        logger.warning(f"Failed to parse Expo push ticket response: {parse_err}")
+                        failed_indices.update(chunk_indices)
+                elif resp.status_code == 429 or resp.status_code >= 500:
                     logger.warning(
                         f"Expo push batch HTTP {resp.status_code} (retryable): {resp.text[:200]}"
                     )
                     failed_indices.update(chunk_indices)
-                elif resp.status_code != 200:
+                else:
                     logger.warning(f"Expo push batch HTTP {resp.status_code}: {resp.text[:200]}")
+                    failed_indices.update(chunk_indices)
             except Exception as e:
                 logger.warning(f"Failed to deliver Expo push batch: {e}")
                 failed_indices.update(chunk_indices)
+
+        if invalid_expo_tokens:
+            await asyncio.to_thread(self._clear_invalid_expo_tokens, invalid_expo_tokens)
+
         return failed_indices
 
 

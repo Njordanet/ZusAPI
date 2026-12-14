@@ -8,6 +8,7 @@ from app.models.notifications import (
     PushSubscriptionRegisterRequest,
     PushSubscriptionResponse,
     PushSubscriptionUnregisterRequest,
+    PushLocationUpdateRequest,
     NotificationStatsResponse,
 )
 from app.services.push_worker import push_worker
@@ -558,6 +559,26 @@ async def register_subscription(
             detail="device_id cannot be empty",
         )
     return await push_worker.register_subscription(payload)
+
+
+@router.post(
+    "/location",
+    status_code=status.HTTP_200_OK,
+    summary="Update subscribed device location if it crossed a 0.05° spatial cell",
+    description="Lightweight endpoint for background Significant Location Change pings.",
+)
+async def update_subscription_location(
+    payload: PushLocationUpdateRequest,
+) -> Dict[str, bool]:
+    if not payload.device_id.strip():
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="device_id cannot be empty",
+        )
+    updated = await push_worker.update_subscription_location_if_moved(
+        payload.device_id, payload.lat, payload.lon
+    )
+    return {"updated": updated}
 
 
 @router.delete(

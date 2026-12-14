@@ -166,6 +166,7 @@ async def test_anti_bounce_hysteresis_and_cooldown(tmp_path):
     worker = PushWorker()
     worker._db_path = tmp_path / "test_hysteresis.db"
     worker._init_sqlite()
+    worker._dispatch_expo_batches = AsyncMock(return_value=set())
 
     # Register 2 devices in same cell (NYC)
     await worker.register_subscription(
@@ -208,7 +209,8 @@ async def test_anti_bounce_hysteresis_and_cooldown(tmp_path):
     )
 
     with patch("app.services.push_worker.doppler_service.get_point_nowcast", new=AsyncMock(return_value=mock_telemetry_approaching)), \
-         patch("app.services.push_worker.weather_service._fetch_nws_polygon_alerts", new=AsyncMock(return_value=[])):
+         patch("app.services.push_worker.weather_service._fetch_nws_polygon_alerts", new=AsyncMock(return_value=[])), \
+         patch("app.services.push_worker.weather_service.get_forecast", new=AsyncMock(return_value=None)):
 
         res = await worker.evaluate_and_dispatch()
         # NYC cell collapses 2 users into 1 cell
@@ -271,6 +273,7 @@ async def test_severe_suppression_and_deduplication(tmp_path):
     worker = PushWorker()
     worker._db_path = tmp_path / "test_severe.db"
     worker._init_sqlite()
+    worker._dispatch_expo_batches = AsyncMock(return_value=set())
 
     # Device with DND enabled, severe breakthrough enabled
     await worker.register_subscription(
@@ -328,7 +331,8 @@ async def test_severe_suppression_and_deduplication(tmp_path):
     )
 
     with patch("app.services.push_worker.doppler_service.get_point_nowcast", new=AsyncMock(return_value=mock_telemetry)), \
-         patch("app.services.push_worker.weather_service._fetch_nws_polygon_alerts", new=AsyncMock(return_value=[severe_alert])):
+         patch("app.services.push_worker.weather_service._fetch_nws_polygon_alerts", new=AsyncMock(return_value=[severe_alert])), \
+         patch("app.services.push_worker.weather_service.get_forecast", new=AsyncMock(return_value=None)):
 
         res = await worker.evaluate_and_dispatch()
 
@@ -1306,6 +1310,470 @@ async def test_warm_active_widget_caches_refreshes_stale_and_skips_fresh():
     assert stats["refreshed"] == 1
     assert stats["skipped"] == 1
     assert warmed_coords == [(42.26, -83.77)]
+
+
+def _write_test_apns_p8(tmp_path) -> str:
+    from cryptography.hazmat.primitives import serialization
+    from cryptography.hazmat.primitives.asymmetric import ec
+
+    key = ec.generate_private_key(ec.SECP256R1())
+    pem = key.private_bytes(
+        encoding=serialization.Encoding.PEM,
+        format=serialization.PrivateFormat.PKCS8,
+        encryption_algorithm=serialization.NoEncryption(),
+    )
+    key_path = tmp_path / "AuthKey_TEST.p8"
+    key_path.write_bytes(pem)
+    return str(key_path)
+
+
+@pytest.mark.asyncio
+async def test_direct_apns_routing_headers_and_host_selection(tmp_path):
+    """
+    Verifies:
+    1. Direct APNs HTTP/2 delivery is preferred over Expo when apns_device_token & .p8 creds exist.
+    2. Sandbox vs production host selection respects apns_environment.
+    3. Tier A, Tier B (Extreme -> time-sensitive), Tier C, and Tier D headers are set properly.
+    """
+    import json as _json
+    import httpx
+    from app.services.push_worker import ApnsAlertClient
+
+    key_path = _write_test_apns_p8(tmp_path)
+    captured_requests = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        captured_requests.append(
+            {
+                "url": str(request.url),
+                "headers": dict(request.headers),
+                "body": _json.loads(request.content.decode("utf-8")),
+            }
+        )
+        return httpx.Response(200, headers={"apns-id": "mock-apns-id"})
+
+    worker = PushWorker()
+    worker._db_path = tmp_path / "test_apns_direct.db"
+    worker._init_sqlite()
+    worker._apns_client = ApnsAlertClient(
+        key_path=key_path,
+        key_id="KEY1234567",
+        team_id="TEAM123456",
+        bundle_id="com.zuscast.mobile",
+        use_sandbox=False,
+        transport=httpx.MockTransport(handler),
+    )
+    worker._dispatch_expo_batches = AsyncMock(side_effect=AssertionError("Expo should not be called when APNs is active"))
+
+    reg = await worker.register_subscription(
+        PushSubscriptionRegisterRequest(
+            device_id="ios_apns_dev_1",
+            expo_push_token="ExponentPushToken[ios-fallback-tok]",
+            apns_device_token="a1b2c3d4e5f6a1b2c3d4e5f6a1b2c3d4e5f6a1b2c3d4e5f6a1b2c3d4e5f6a1b2",
+            apns_environment="sandbox",
+            platform="ios",
+            lat=42.26,
+            lon=-83.77,
+            timezone="America/New_York",
+            city="Ann Arbor",
+            temp_unit="F",
+            notifications_enabled=True,
+            dnd_enabled=False,
+            precip_alerts_enabled=True,
+            severe_alerts_enabled=True,
+            morning_briefing_enabled=True,
+            morning_briefing_time="07:30",
+            freeze_alert_enabled=True,
+        )
+    )
+    assert reg.has_apns_token is True
+    assert reg.server_briefings_supported is True
+
+    # 1. Tier A (precip) + Tier D (morning) + Tier C (freeze)
+    rates_approaching = [0.0] * 61
+    for m in range(12, 35):
+        rates_approaching[m] = 2.0
+    mock_telemetry = RadarLocalTelemetry(
+        inConusGrid=True,
+        currentDbz=0.0,
+        precipRateMmHr=0.0,
+        minuteByMinuteRates=rates_approaching,
+    )
+    mock_wx = _build_rich_mock_wx(datetime(2026, 11, 14, 7, 32, tzinfo=ZoneInfo("America/New_York")).astimezone(timezone.utc))
+    mock_wx.hourly[0].temperature = -3.0  # Trigger freeze Tier C
+
+    _MockDateTime._mock_now = datetime(2026, 11, 14, 7, 32, tzinfo=ZoneInfo("America/New_York")).astimezone(timezone.utc)
+    with patch("app.services.push_worker.datetime", _MockDateTime), \
+         patch("app.services.push_worker.doppler_service.get_point_nowcast", new=AsyncMock(return_value=mock_telemetry)), \
+         patch("app.services.push_worker.weather_service._fetch_nws_polygon_alerts", new=AsyncMock(return_value=[])), \
+         patch("app.services.push_worker.weather_service.get_forecast", new=AsyncMock(return_value=mock_wx)):
+
+        res1 = await worker.evaluate_and_dispatch()
+        assert res1["dispatched"] == 3  # Tier A precip + Tier D morning + Tier C freeze
+
+    assert len(captured_requests) == 3
+    for req in captured_requests:
+        assert req["url"].startswith("https://api.sandbox.push.apple.com/3/device/")
+        assert req["headers"]["apns-push-type"] == "alert"
+        assert req["headers"]["apns-topic"] == "com.zuscast.mobile"
+
+    precip_req = next(r for r in captured_requests if r["body"].get("type") == "precip")
+    assert precip_req["headers"]["apns-priority"] == "10"
+    assert "apns-expiration" in precip_req["headers"]
+    assert precip_req["headers"]["apns-collapse-id"].startswith("precip-")
+    assert precip_req["body"]["aps"]["interruption-level"] == "active"
+
+    briefing_req = next(r for r in captured_requests if r["body"].get("type") == "briefing_morning")
+    assert briefing_req["headers"]["apns-priority"] == "5"
+    assert briefing_req["headers"]["apns-collapse-id"] == "briefing-2026-11-14"
+    assert briefing_req["body"]["aps"]["interruption-level"] == "active"
+
+    freeze_req = next(r for r in captured_requests if r["body"].get("type") == "ambient_freeze")
+    assert freeze_req["headers"]["apns-priority"] == "5"
+    assert freeze_req["headers"]["apns-collapse-id"] == "ambient-freeze-2026-11-14"
+
+    # 2. Tier B Extreme alert -> time-sensitive (never critical), apns-priority 10, alert- collapse-id
+    captured_requests.clear()
+    worker._cell_alerts_cache.clear()
+    extreme_alert = WeatherAlertModel(
+        id="NWS-EXTREME-999",
+        event="Tornado Warning",
+        headline="Tornado Warning for Washtenaw County.",
+        severity="Extreme",
+        urgency="Immediate",
+    )
+    with patch("app.services.push_worker.datetime", _MockDateTime), \
+         patch("app.services.push_worker.doppler_service.get_point_nowcast", new=AsyncMock(return_value=mock_telemetry)), \
+         patch("app.services.push_worker.weather_service._fetch_nws_polygon_alerts", new=AsyncMock(return_value=[extreme_alert])), \
+         patch("app.services.push_worker.weather_service.get_forecast", new=AsyncMock(return_value=mock_wx)):
+
+        res2 = await worker.evaluate_and_dispatch()
+        assert res2["dispatched"] == 1
+
+    assert len(captured_requests) == 1
+    sev_req = captured_requests[0]
+    assert sev_req["headers"]["apns-priority"] == "10"
+    assert "apns-expiration" in sev_req["headers"]
+    assert sev_req["headers"]["apns-collapse-id"] == "alert-NWS-EXTREME-999"
+    assert sev_req["body"]["aps"]["interruption-level"] == "time-sensitive"
+
+
+@pytest.mark.asyncio
+async def test_apns_410_clears_token_and_skips_dedup(tmp_path):
+    """
+    Verifies APNs HTTP 410 Unregistered clears apns_device_token in SQLite
+    and does NOT commit dispatched_nws_alerts dedup ledger.
+    """
+    import httpx
+    from app.services.push_worker import ApnsAlertClient
+
+    key_path = _write_test_apns_p8(tmp_path)
+
+    def handler_410(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(410, json={"reason": "Unregistered"})
+
+    worker = PushWorker()
+    worker._db_path = tmp_path / "test_apns_410.db"
+    worker._init_sqlite()
+    worker._apns_client = ApnsAlertClient(
+        key_path=key_path,
+        key_id="KEY1234567",
+        team_id="TEAM123456",
+        bundle_id="com.zuscast.mobile",
+        use_sandbox=False,
+        transport=httpx.MockTransport(handler_410),
+    )
+
+    await worker.register_subscription(
+        PushSubscriptionRegisterRequest(
+            device_id="ios_410_dev",
+            apns_device_token="deadbeef" * 8,
+            apns_environment="production",
+            platform="ios",
+            lat=42.26,
+            lon=-83.77,
+            timezone="America/New_York",
+            notifications_enabled=True,
+            dnd_enabled=False,
+            severe_alerts_enabled=True,
+        )
+    )
+
+    mock_telemetry = RadarLocalTelemetry(
+        inConusGrid=True,
+        currentDbz=0.0,
+        precipRateMmHr=0.0,
+        minuteByMinuteRates=[0.0] * 61,
+    )
+    alert = WeatherAlertModel(
+        id="NWS-410-TEST",
+        event="Severe Thunderstorm Warning",
+        headline="Warning",
+        severity="Severe",
+        urgency="Immediate",
+    )
+
+    with patch("app.services.push_worker.doppler_service.get_point_nowcast", new=AsyncMock(return_value=mock_telemetry)), \
+         patch("app.services.push_worker.weather_service._fetch_nws_polygon_alerts", new=AsyncMock(return_value=[alert])), \
+         patch("app.services.push_worker.weather_service.get_forecast", new=AsyncMock(return_value=None)):
+
+        res = await worker.evaluate_and_dispatch()
+        assert res["dispatched"] == 0
+
+    with worker._get_connection() as conn:
+        row = conn.execute(
+            "SELECT apns_device_token FROM push_subscriptions WHERE device_id = 'ios_410_dev'"
+        ).fetchone()
+        assert row["apns_device_token"] is None
+        dedup_cnt = conn.execute(
+            "SELECT COUNT(*) AS c FROM dispatched_nws_alerts WHERE device_id = 'ios_410_dev'"
+        ).fetchone()["c"]
+        assert dedup_cnt == 0
+
+
+@pytest.mark.asyncio
+async def test_expo_http_200_ticket_error_clears_token_and_skips_dedup(tmp_path):
+    """
+    Verifies:
+    1. _dispatch_expo_batches parses HTTP 200 ticket errors (DeviceNotRegistered),
+       clears expo_push_token, and skips dedup commit for failed tickets while keeping ok ones.
+    2. Extreme NWS alerts use interruptionLevel == "time-sensitive" in Expo payload.
+    """
+    import json as _json
+    import httpx
+
+    worker = PushWorker()
+    worker._db_path = tmp_path / "test_expo_tickets.db"
+    worker._init_sqlite()
+
+    await worker.register_subscription(
+        PushSubscriptionRegisterRequest(
+            device_id="expo_ok_dev",
+            expo_push_token="ExponentPushToken[ok-token]",
+            lat=42.26,
+            lon=-83.77,
+            timezone="America/New_York",
+            notifications_enabled=True,
+            dnd_enabled=False,
+            severe_alerts_enabled=True,
+        )
+    )
+    await worker.register_subscription(
+        PushSubscriptionRegisterRequest(
+            device_id="expo_dead_dev",
+            expo_push_token="ExponentPushToken[dead-token]",
+            lat=42.26,
+            lon=-83.77,
+            timezone="America/New_York",
+            notifications_enabled=True,
+            dnd_enabled=False,
+            severe_alerts_enabled=True,
+        )
+    )
+
+    captured_expo_payloads = []
+
+    def expo_handler(request: httpx.Request) -> httpx.Response:
+        batch = _json.loads(request.content.decode("utf-8"))
+        captured_expo_payloads.extend(batch)
+        tickets = []
+        for item in batch:
+            if item["to"] == "ExponentPushToken[dead-token]":
+                tickets.append({"status": "error", "details": {"error": "DeviceNotRegistered"}})
+            else:
+                tickets.append({"status": "ok", "id": "ticket-ok"})
+        return httpx.Response(200, json={"data": tickets})
+
+    mock_telemetry = RadarLocalTelemetry(
+        inConusGrid=True,
+        currentDbz=0.0,
+        precipRateMmHr=0.0,
+        minuteByMinuteRates=[0.0] * 61,
+    )
+    extreme_alert = WeatherAlertModel(
+        id="NWS-EXPO-EXTREME",
+        event="Tornado Warning",
+        headline="Tornado Warning",
+        severity="Extreme",
+        urgency="Immediate",
+    )
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(expo_handler)) as mock_http:
+        with patch("app.services.push_worker.http_pool.get_client", return_value=mock_http), \
+             patch("app.services.push_worker.doppler_service.get_point_nowcast", new=AsyncMock(return_value=mock_telemetry)), \
+             patch("app.services.push_worker.weather_service._fetch_nws_polygon_alerts", new=AsyncMock(return_value=[extreme_alert])), \
+             patch("app.services.push_worker.weather_service.get_forecast", new=AsyncMock(return_value=None)):
+
+            res = await worker.evaluate_and_dispatch()
+            assert res["dispatched"] == 1
+
+    assert len(captured_expo_payloads) == 2
+    assert all(p["interruptionLevel"] == "time-sensitive" for p in captured_expo_payloads)
+
+    with worker._get_connection() as conn:
+        dead_row = conn.execute(
+            "SELECT expo_push_token FROM push_subscriptions WHERE device_id = 'expo_dead_dev'"
+        ).fetchone()
+        assert dead_row["expo_push_token"] is None
+        ok_row = conn.execute(
+            "SELECT expo_push_token FROM push_subscriptions WHERE device_id = 'expo_ok_dev'"
+        ).fetchone()
+        assert ok_row["expo_push_token"] == "ExponentPushToken[ok-token]"
+
+        dedup_rows = conn.execute("SELECT device_id FROM dispatched_nws_alerts").fetchall()
+        assert [r["device_id"] for r in dedup_rows] == ["expo_ok_dev"]
+
+
+@pytest.mark.asyncio
+async def test_location_endpoint_and_legacy_migration(tmp_path):
+    """
+    Verifies POST /api/v1/notifications/location updates cell only on 0.05° crossing,
+    and _init_sqlite auto-migrates legacy tables missing apns_device_token/apns_environment/platform.
+    """
+    db_path = tmp_path / "legacy.db"
+    with sqlite3.connect(str(db_path)) as conn:
+        conn.execute(
+            """
+            CREATE TABLE push_subscriptions (
+                device_id TEXT PRIMARY KEY,
+                expo_push_token TEXT,
+                lat REAL NOT NULL,
+                lon REAL NOT NULL,
+                cell_lat REAL NOT NULL,
+                cell_lon REAL NOT NULL,
+                timezone TEXT NOT NULL DEFAULT 'UTC',
+                notifications_enabled INTEGER NOT NULL DEFAULT 1,
+                dnd_enabled INTEGER NOT NULL DEFAULT 0,
+                dnd_start_time TEXT NOT NULL DEFAULT '22:00',
+                dnd_end_time TEXT NOT NULL DEFAULT '07:00',
+                dnd_severe_breakthrough INTEGER NOT NULL DEFAULT 1,
+                precip_alerts_enabled INTEGER NOT NULL DEFAULT 1,
+                precip_sensitivity TEXT NOT NULL DEFAULT 'any',
+                severe_alerts_enabled INTEGER NOT NULL DEFAULT 1,
+                updated_at TEXT NOT NULL
+            );
+            """
+        )
+        conn.commit()
+
+    worker = PushWorker()
+    worker._db_path = db_path
+    worker._init_sqlite()
+
+    with worker._get_connection() as conn:
+        cols = {r["name"] for r in conn.execute("PRAGMA table_info(push_subscriptions)").fetchall()}
+        assert {"apns_device_token", "apns_environment", "platform"}.issubset(cols)
+
+    await worker.register_subscription(
+        PushSubscriptionRegisterRequest(
+            device_id="loc_ep_dev",
+            apns_device_token="abc123",
+            apns_environment="production",
+            platform="ios",
+            lat=42.26,
+            lon=-83.77,
+        )
+    )
+
+    client = TestClient(app)
+    with patch("app.api.v1.endpoints.notifications.push_worker", worker):
+        r_empty = client.post("/api/v1/notifications/location", json={"device_id": "  ", "lat": 42.26, "lon": -83.77})
+        assert r_empty.status_code == 400
+
+        r_same = client.post("/api/v1/notifications/location", json={"device_id": "loc_ep_dev", "lat": 42.262, "lon": -83.772})
+        assert r_same.status_code == 200
+        assert r_same.json() == {"updated": False}
+
+        r_moved = client.post("/api/v1/notifications/location", json={"device_id": "loc_ep_dev", "lat": 42.33, "lon": -83.05})
+        assert r_moved.status_code == 200
+        assert r_moved.json() == {"updated": True}
+
+        r_unknown = client.post("/api/v1/notifications/location", json={"device_id": "nonexistent", "lat": 42.33, "lon": -83.05})
+        assert r_unknown.status_code == 200
+        assert r_unknown.json() == {"updated": False}
+
+
+@pytest.mark.asyncio
+async def test_tier_c_cold_cell_throttling_and_cooldown(tmp_path):
+    """
+    Verifies Tier C cold-cell refresh:
+    1. Fetches at most once per 60 minutes per unique 0.05° cell when cache is cold.
+    2. Skips fetch when weather_service.is_open_meteo_cooling_down() is True.
+    3. Skips fetch when weather_service._cache has a fresh entry.
+    """
+    worker = PushWorker()
+    worker._db_path = tmp_path / "test_tier_c_cold.db"
+    worker._init_sqlite()
+    worker._dispatch_expo_batches = AsyncMock(return_value=set())
+
+    await worker.register_subscription(
+        PushSubscriptionRegisterRequest(
+            device_id="tierc_dev_1",
+            expo_push_token="ExponentPushToken[tierc-1]",
+            lat=42.26,
+            lon=-83.77,
+            timezone="America/New_York",
+            notifications_enabled=True,
+            dnd_enabled=False,
+            freeze_alert_enabled=True,
+        )
+    )
+
+    mock_telemetry = RadarLocalTelemetry(
+        inConusGrid=True,
+        currentDbz=0.0,
+        precipRateMmHr=0.0,
+        minuteByMinuteRates=[0.0] * 61,
+    )
+    base_now = datetime(2026, 11, 14, 14, 0, tzinfo=timezone.utc)
+    mock_wx = _build_rich_mock_wx(base_now)
+    mock_get_forecast = AsyncMock(return_value=mock_wx)
+
+    # 1. Open-Meteo cooling down -> 0 cold-cell fetches
+    _MockDateTime._mock_now = base_now
+    with patch("app.services.push_worker.datetime", _MockDateTime), \
+         patch("app.services.push_worker.doppler_service.get_point_nowcast", new=AsyncMock(return_value=mock_telemetry)), \
+         patch("app.services.push_worker.weather_service._fetch_nws_polygon_alerts", new=AsyncMock(return_value=[])), \
+         patch("app.services.push_worker.weather_service.is_open_meteo_cooling_down", return_value=True), \
+         patch("app.services.push_worker.weather_service._cache", {}), \
+         patch("app.services.push_worker.weather_service.get_forecast", mock_get_forecast):
+
+        await worker.evaluate_and_dispatch()
+        assert mock_get_forecast.await_count == 0
+
+    # 2. Not cooling down + cold cache -> 1 fetch; 10 min later -> still throttled (0 fetches)
+    with patch("app.services.push_worker.datetime", _MockDateTime), \
+         patch("app.services.push_worker.doppler_service.get_point_nowcast", new=AsyncMock(return_value=mock_telemetry)), \
+         patch("app.services.push_worker.weather_service._fetch_nws_polygon_alerts", new=AsyncMock(return_value=[])), \
+         patch("app.services.push_worker.weather_service.is_open_meteo_cooling_down", return_value=False), \
+         patch("app.services.push_worker.weather_service._cache", {}), \
+         patch("app.services.push_worker.weather_service.get_forecast", mock_get_forecast):
+
+        await worker.evaluate_and_dispatch()
+        assert mock_get_forecast.await_count == 1
+
+        _MockDateTime._mock_now = base_now + timedelta(minutes=10)
+        await worker.evaluate_and_dispatch()
+        assert mock_get_forecast.await_count == 1
+
+        # 3. 61 minutes later -> allowed again (2nd fetch)
+        _MockDateTime._mock_now = base_now + timedelta(minutes=61)
+        await worker.evaluate_and_dispatch()
+        assert mock_get_forecast.await_count == 2
+
+    # 4. Warm weather_service._cache -> skips get_forecast even after >60m
+    _MockDateTime._mock_now = base_now + timedelta(minutes=130)
+    warm_ts = _MockDateTime.fromtimestamp(_MockDateTime._mock_now.timestamp(), tz=timezone.utc)
+    warm_cache = {"42.25:-83.75": {"cached_at": warm_ts, "data": mock_wx}}
+    with patch("app.services.push_worker.datetime", _MockDateTime), \
+         patch("app.services.push_worker.doppler_service.get_point_nowcast", new=AsyncMock(return_value=mock_telemetry)), \
+         patch("app.services.push_worker.weather_service._fetch_nws_polygon_alerts", new=AsyncMock(return_value=[])), \
+         patch("app.services.push_worker.weather_service.is_open_meteo_cooling_down", return_value=False), \
+         patch("app.services.push_worker.weather_service._cache", warm_cache), \
+         patch("app.services.push_worker.weather_service.get_forecast", mock_get_forecast):
+
+        await worker.evaluate_and_dispatch()
+        assert mock_get_forecast.await_count == 2
 
 
 

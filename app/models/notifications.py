@@ -21,6 +21,11 @@ _TIER_A_B_SETTINGS_KEYS = (
 class PushSubscriptionRegisterRequest(BaseModel):
     device_id: str = Field(..., description="Unique client device identifier")
     expo_push_token: Optional[str] = Field(None, description="Expo push token (e.g. ExponentPushToken[...])")
+    apns_device_token: Optional[str] = Field(None, description="Direct iOS APNs device push token (hex)")
+    apns_environment: Optional[Literal["production", "sandbox"]] = Field(
+        None, description="APNs environment: production or sandbox"
+    )
+    platform: Optional[Literal["ios", "android"]] = Field(None, description="Client platform: ios or android")
     lat: float = Field(..., description="Client latitude")
     lon: float = Field(..., description="Client longitude")
     timezone: str = Field("UTC", description="IANA Timezone (e.g. America/New_York)")
@@ -58,6 +63,15 @@ class PushSubscriptionRegisterRequest(BaseModel):
         if isinstance(d.get("expo_push_token"), str):
             tok = d["expo_push_token"].strip()
             d["expo_push_token"] = tok if (tok.startswith("ExponentPushToken[") or tok.startswith("ExpoPushToken[")) else None
+        if isinstance(d.get("apns_device_token"), str):
+            apns_tok = d["apns_device_token"].strip()
+            d["apns_device_token"] = apns_tok or None
+        if isinstance(d.get("apns_environment"), str):
+            apns_env = d["apns_environment"].strip().lower()
+            d["apns_environment"] = apns_env or None
+        if isinstance(d.get("platform"), str):
+            plat = d["platform"].strip().lower()
+            d["platform"] = plat or None
         if "temp_unit" in d and d["temp_unit"] is not None:
             d["temp_unit"] = "C" if str(d["temp_unit"]).strip().upper() == "C" else "F"
         if "wind_unit" in d and d["wind_unit"] is not None:
@@ -73,6 +87,7 @@ class PushSubscriptionRegisterRequest(BaseModel):
 class PushSubscriptionResponse(BaseModel):
     device_id: str
     expo_push_token: Optional[str] = None
+    has_apns_token: bool = False
     lat: float
     lon: float
     cell_lat: float
@@ -102,6 +117,12 @@ class PushSubscriptionResponse(BaseModel):
 
 class PushSubscriptionUnregisterRequest(BaseModel):
     device_id: str
+
+
+class PushLocationUpdateRequest(BaseModel):
+    device_id: str = Field(..., description="Unique client device identifier")
+    lat: float = Field(..., description="Client latitude")
+    lon: float = Field(..., description="Client longitude")
 
 
 class NotificationStatsResponse(BaseModel):

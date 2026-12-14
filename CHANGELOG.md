@@ -2,6 +2,14 @@
 
 All notable changes to this service will be documented in this file.
 
+## [v1.18.0] - 2026-12-14
+
+### iOS Notification Reliability, Time-Sensitive Alerts & Background Location Updates
+- **Direct iOS Push Delivery**: Added direct push alert delivery for iOS with tier-based priority, expiration, collapse grouping, and automatic cleanup of expired device tokens.
+- **Time-Sensitive Severe Weather Alerts**: Delivered severe and extreme weather warnings with time-sensitive alert priority and delivery-confirmed deduplication across push transports.
+- **Background Location Updates**: Added a lightweight location update path so weather alerts follow moving devices across spatial cells without full re-registration.
+- **Ambient Weather Monitoring**: Enabled hourly cold-cell checks for freeze, air quality, and high wind advisories while respecting existing cache and rate-limit safeguards.
+
 ## [v1.17.1] - 2026-12-14
 
 ### Live Activity Reliability & Winter Nowcast Precision
