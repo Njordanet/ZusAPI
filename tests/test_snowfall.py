@@ -5,11 +5,21 @@ import numpy as np
 import pytest
 from PIL import Image
 
-from app.api.v1.endpoints.snowfall import _accumulating_snow_in, _liquid_split, _point_in_rings, _uncertainty_note, _point_summary, get_snowfall_tile
+from app.api.v1.endpoints.snowfall import (
+    _accumulating_snow_in,
+    _liquid_split,
+    _point_in_rings,
+    _point_summary,
+    _tile_template,
+    _uncertainty_note,
+    get_snowfall_tile,
+)
 from app.services.snowfall_service import (
     CHANCE_THRESHOLDS_CM,
     CHANCE_THRESHOLDS_IN,
     LambertGrid,
+    SNOW_BANDS,
+    SNOW_PALETTE_VERSION,
     SnowfallRun,
     SnowfallService,
     chain_hourly,
@@ -269,3 +279,29 @@ def test_liquid_split_separates_rain_mix_from_snow():
     aa = _liquid_split([(t, 0.0, 0.40), (t, 3.8, 0.39)])        # Ann Arbor: ~half the liquid comes as rain/mix first
     assert _uncertainty_note("low", aa) == "changeover" and _uncertainty_note("medium", aa) == "changeover"
     assert _uncertainty_note("high", aa) is None and _uncertainty_note("medium", split) is None
+
+
+def test_snow_bands_adjacent_contrast_on_dark_basemap():
+    base = (38, 40, 44)  # Esri dark-gray canvas
+    alpha = 0.68
+    composited = []
+    for _, hexc, _ in SNOW_BANDS:
+        rgb = tuple(int(hexc[i:i + 2], 16) for i in (1, 3, 5))
+        composited.append(tuple(round(c * alpha + b * (1.0 - alpha)) for c, b in zip(rgb, base)))
+
+    for a, b in zip(composited, composited[1:]):
+        dist = sum((x - y) ** 2 for x, y in zip(a, b)) ** 0.5
+        assert dist >= 30.0
+
+    # 3-4" (idx 3) stays pure blue while 4-6" (idx 4) makes a clear jump to violet
+    blue_3_4, violet_4_6 = composited[3], composited[4]
+    jump = sum((x - y) ** 2 for x, y in zip(blue_3_4, violet_4_6)) ** 0.5
+    assert jump >= 65.0
+    assert blue_3_4[0] < 50
+    assert violet_4_6[0] > 95
+
+
+def test_tile_template_includes_palette_version():
+    run = _synthetic_run()
+    url = _tile_template("https://api.zuscast.com", run, 13, 37)
+    assert url.endswith(f"?v={SNOW_PALETTE_VERSION}")

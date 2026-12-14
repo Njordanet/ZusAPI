@@ -73,7 +73,7 @@ class SnowfallAlertsResponse(BaseModel):
     ready: bool
     issuedAt: Optional[str] = None
     legend: List[SnowfallLegendItem]
-    suggestedOpacity: float = 0.6
+    suggestedOpacity: float = 0.68
     maxNativeZoom: int = 9
     conusBbox: List[float]
     alerts: List[SnowfallAlert] = []
@@ -88,7 +88,7 @@ class SnowfallManifest(BaseModel):
     tileUrlTemplate: Optional[str] = None    # .../{h0}-{h1}/{z}/{x}/{y}.png
     next24hTileUrl: Optional[str] = None
     next48hTileUrl: Optional[str] = None
-    suggestedOpacity: float = 0.6
+    suggestedOpacity: float = 0.68
     maxNativeZoom: int = 9
     conusBbox: List[float]
 

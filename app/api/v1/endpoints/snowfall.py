@@ -26,6 +26,7 @@ from app.services.snowfall_service import (
     CHANCE_THRESHOLDS_IN,
     MAX_NATIVE_ZOOM,
     SNOW_BANDS,
+    SNOW_PALETTE_VERSION,
     SnowfallRun,
     is_winter_event,
     monotonic_quantiles,
@@ -38,7 +39,7 @@ from app.services.snowfall_service import (
 router = APIRouter()
 
 CONUS_BBOX = [-125.5, 23.0, -66.0, 50.0]
-SUGGESTED_OPACITY = 0.6
+SUGGESTED_OPACITY = 0.68
 _NWS_HEADERS = {"Accept": "application/geo+json"}
 _ZONE_TTL_S = 7 * 86400
 _zone_cache: Dict[str, Tuple[float, List[List[List[float]]]]] = {}
@@ -57,7 +58,7 @@ def _base_url(request: Request) -> str:
 
 
 def _tile_template(base: str, run: SnowfallRun, h0: int, h1: int) -> str:
-    return f"{base}/api/v1/snowfall/tiles/{run.tag}/{h0}-{h1}/{{z}}/{{x}}/{{y}}.png"
+    return f"{base}/api/v1/snowfall/tiles/{run.tag}/{h0}-{h1}/{{z}}/{{x}}/{{y}}.png?v={SNOW_PALETTE_VERSION}"
 
 
 def _cache(response: Response, max_age: int, s_maxage: int, immutable: bool = False) -> None:
@@ -277,7 +278,7 @@ async def get_snowfall_manifest(request: Request, response: Response):
         forecastHours=run.hours,
         lastForecastHour=run.last_hour,
         legend=_legend(),
-        tileUrlTemplate=f"{base}/api/v1/snowfall/tiles/{run.tag}/{{h0}}-{{h1}}/{{z}}/{{x}}/{{y}}.png",
+        tileUrlTemplate=f"{base}/api/v1/snowfall/tiles/{run.tag}/{{h0}}-{{h1}}/{{z}}/{{x}}/{{y}}.png?v={SNOW_PALETTE_VERSION}",
         next24hTileUrl=_tile_template(base, run, 0, h24),
         next48hTileUrl=_tile_template(base, run, 0, h48),
         suggestedOpacity=SUGGESTED_OPACITY,

@@ -53,19 +53,21 @@ CHANCE_THRESHOLDS_IN: Tuple[float, ...] = (0.5, 1, 2, 3, 4, 6, 8, 12, 18, 24)
 CHANCE_THRESHOLDS_CM: Tuple[float, ...] = (1, 2, 5, 10, 15, 20, 30, 45, 60)
 TILE_SIZE = 256
 MAX_NATIVE_ZOOM = 9
+SNOW_PALETTE_VERSION = 2
 
 # Snowfall bands (inches) -> colour. Index 0 of the PNG palette is transparent.
+# Blues (T–4") stay pure blue with zero purple cast; 4"+ steps cleanly into violet -> magenta -> coral -> cream.
 SNOW_BANDS: List[Tuple[float, str, str]] = [
-    (0.1, "#9ec9ff", "T–1"),
-    (1.0, "#5aa2ff", "1–2"),
-    (2.0, "#2f6fe8", "2–3"),
-    (3.0, "#2d3fc7", "3–4"),
-    (4.0, "#6a35c9", "4–6"),
-    (6.0, "#a634c4", "6–8"),
-    (8.0, "#d63fb0", "8–12"),
-    (12.0, "#ff5f8f", "12–18"),
-    (18.0, "#ff9f7a", "18–24"),
-    (24.0, "#ffe0b8", "24+"),
+    (0.1, "#bae6fd", "T–1"),
+    (1.0, "#60b6ff", "1–2"),
+    (2.0, "#2582f6", "2–3"),
+    (3.0, "#1d4ed8", "3–4"),
+    (4.0, "#8b3cf7", "4–6"),
+    (6.0, "#d946ef", "6–8"),
+    (8.0, "#f43f8e", "8–12"),
+    (12.0, "#ff6b6b", "12–18"),
+    (18.0, "#ffa96b", "18–24"),
+    (24.0, "#fef0c7", "24+"),
 ]
 
 WINTER_EVENT_KEYWORDS = (
