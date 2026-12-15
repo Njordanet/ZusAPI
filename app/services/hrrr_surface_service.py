@@ -191,6 +191,8 @@ def gate_hrrr_1km_with_prate(
 class HrrrSurfaceService:
     """Downloads, decodes, remaps, and caches HRRR surface PRATE & precip-phase grids on 4km CONUS."""
 
+    _MAX_SURFACE_CACHE = 4
+
     def __init__(self) -> None:
         self._lut_row: Optional[np.ndarray] = None
         self._lut_col: Optional[np.ndarray] = None
@@ -326,7 +328,7 @@ class HrrrSurfaceService:
         disk_hit = await asyncio.to_thread(self._read_npz_sync, disk_path)
         if disk_hit is not None:
             self._surface_cache[ck] = disk_hit
-            while len(self._surface_cache) > 48:
+            while len(self._surface_cache) > self._MAX_SURFACE_CACHE:
                 self._surface_cache.popitem(last=False)
             return disk_hit
 
@@ -394,7 +396,7 @@ class HrrrSurfaceService:
                 span_s,
             )
             self._surface_cache[ck] = result
-            while len(self._surface_cache) > 48:
+            while len(self._surface_cache) > self._MAX_SURFACE_CACHE:
                 self._surface_cache.popitem(last=False)
             await asyncio.to_thread(self._write_npz_sync, disk_path, result[0], result[1])
             return result

@@ -1951,6 +1951,7 @@ class DopplerRadarService:
                 hrrr_grids: Dict[int, np.ndarray] = {}
                 hrrr_1km_map: Dict[int, np.ndarray] = {}
                 hrrr_phase_map: Dict[int, np.ndarray] = {}
+                blended_hrrr_1km_keys: List[str] = []
                 gate_tag = f"g{int(settings.radar_hrrr_surface_gate)}"
                 try:
                     hrrr_base = "https://mesonet.agron.iastate.edu/data/gis/images/4326/hrrr"
@@ -2051,6 +2052,37 @@ class DopplerRadarService:
                                     hrrr_1km_map[h_off] = self._hrrr_1km_cache[ck_1km]
 
                             await asyncio.gather(*(_load_hrrr_offset(o) for o in needed_hrrr_offs))
+
+                            # Prune stale intra-hour lead0 entries from HRRR caches so only the active cycle is kept
+                            active_1km_keys = {
+                                f"{init_tag}:{lead0 + o}:{gate_tag}"
+                                for o in needed_hrrr_offs
+                                if o >= 30 and lead0 + o <= 1080
+                            }
+                            for stale_ck in [k for k in self._hrrr_1km_cache if k not in active_1km_keys]:
+                                self._hrrr_1km_cache.pop(stale_ck, None)
+
+                            active_flow_keys = {
+                                f"{init_tag}:{lead0 + o}"
+                                for o in (0, 30, 60, 90, 120)
+                                if lead0 + o <= 1080
+                            }
+                            for stale_ck in [k for k in self._hrrr_flow_raw_cache if k not in active_flow_keys]:
+                                self._hrrr_flow_raw_cache.pop(stale_ck, None)
+
+                            active_phase_keys = {
+                                f"{init_tag}:{lead0 + o}"
+                                for o in needed_hrrr_offs
+                                if lead0 + o <= 1080
+                            }
+                            for stale_ck in [k for k in self._hrrr_phase_4km_cache if k not in active_phase_keys]:
+                                self._hrrr_phase_4km_cache.pop(stale_ck, None)
+
+                            blended_hrrr_1km_keys = [
+                                f"{init_tag}:{lead0 + o}:{gate_tag}"
+                                for o in (30, 45, 60, 90)
+                                if lead0 + o <= 1080
+                            ]
                 except Exception as e:
                     print(f"⚠️ HRRR 12h reflectivity guidance fetch warning: {e}")
 
@@ -2177,10 +2209,21 @@ class DopplerRadarService:
                         )
                     future_frames.append(fut_obj)
 
+                # Drop unblended +30..+90m HRRR 1km grids now that their blended frames are built
+                for b_ck in blended_hrrr_1km_keys:
+                    self._hrrr_1km_cache.pop(b_ck, None)
+
                 # Evict any stale nowcast/alias tiles from cache on refresh
                 stale_keys = [k for k in self._tile_cache if k.startswith("nowcast_") or k.startswith("latest:")]
                 for k in stale_keys:
                     self._tile_cache.pop(k, None)
+
+                # Evict stale regional packs from previous live_fid cycles
+                if hasattr(self, "_regional_pack_cache") and self._regional_pack_cache:
+                    live_marker = f":{live_frame.frame_id}:"
+                    stale_packs = [k for k in self._regional_pack_cache if live_marker not in k]
+                    for k in stale_packs:
+                        self._regional_pack_cache.pop(k, None)
 
                 # Rebuild ordered ring buffer
                 updated_map: OrderedDict[str, DopplerGridFrame] = OrderedDict()
@@ -2197,6 +2240,7 @@ class DopplerRadarService:
 
                 # Update dataset inventory metadata on disk off the event loop
                 await asyncio.to_thread(self._update_dataset_catalog, live_frame, len(updated_map))
+                await asyncio.to_thread(_trim_process_heap)
             except Exception as e:
                 print(f"⚠️ Doppler dataset refresh warning: {e}")
             finally:

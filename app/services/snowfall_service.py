@@ -31,6 +31,7 @@ from PIL import Image, ImageDraw
 
 from app.config import settings
 from app.services.http_client import http_pool
+from app.services.mrms_dualpol_service import _trim_process_heap
 
 try:  # GRIB2 decoder (present in the production image)
     import eccodes  # type: ignore
@@ -653,15 +654,128 @@ class SnowfallService:
                 return a, b, out
 
             idxs = dict(await asyncio.gather(*(fetch_idx(fh) for fh in range(1, settings.snowfall_max_hours + 1))))
-            steps = chain_hourly(idxs)
+            steps = sorted(chain_hourly(idxs), key=lambda t: t[1])
             if not steps or steps[-1][1] < 24:
                 return {"status": "incomplete", "run": run.strftime("%Y%m%d%H")}
-            six = chain_six_hour({k: v for k, v in idxs.items() if k <= steps[-1][1] + 6})
-            hourly = await asyncio.gather(*(fetch_msgs(a, b, r) for a, b, r in steps))
-            six_msgs = await asyncio.gather(*(fetch_msgs(a, b, r) for a, b, r in six))
-            path = await asyncio.to_thread(self._build_run_sync, run, hourly, six_msgs)
+            six = sorted(
+                chain_six_hour({k: v for k, v in idxs.items() if k <= steps[-1][1] + 6}),
+                key=lambda t: t[1],
+            )
+
+            # Stream GRIB2 fetches in small batches directly into float16 memmaps to avoid
+            # holding ~500-900 MB of raw GRIB2 payloads in RAM simultaneously.
+            tag = run.strftime("%Y%m%d%H")
+            tmp = self.root / f".building_{tag}"
+            final = self.root / tag
+            hours = [0] + [b for _, b, _ in steps]
+            hours6: List[int] = ([six[0][0]] + [b for _, b, _ in six]) if six else []
+            variants6 = [v for v in PCT_VARIANTS if all(v in r for _, _, r in six)] if six else []
+            meta_grid: Optional[Dict[str, Any]] = None
+            cums: Dict[str, np.ndarray] = {}
+            running: Dict[str, np.ndarray] = {}
+            batch_size = 6
+
+            def _prepare_tmp_sync() -> None:
+                if tmp.exists():
+                    shutil.rmtree(tmp)
+                tmp.mkdir(parents=True)
+
+            def _write_hourly_batch_sync(start_idx: int, batch_items) -> None:
+                nonlocal meta_grid
+                for offset, (_, b, msgs) in enumerate(batch_items):
+                    if "det" not in msgs:
+                        raise RuntimeError(f"missing expected snowfall at +{b}h")
+                    slot = start_idx + offset + 1
+                    for name in VARIANTS:
+                        grid, m = decode_snow_message(msgs.get(name) or msgs["det"])
+                        meta_grid = meta_grid or m
+                        if name not in cums:
+                            cums[name] = np.lib.format.open_memmap(
+                                tmp / f"cum_{name}.npy", mode="w+", dtype=np.float16, shape=(len(hours), *grid.shape)
+                            )
+                            cums[name][0] = 0
+                            running[name] = np.zeros(grid.shape, np.float32)
+                        running[name] += grid
+                        cums[name][slot] = running[name].astype(np.float16)
+
+            def _flush_hourly_sync() -> Tuple[int, int]:
+                for c in cums.values():
+                    c.flush()
+                shape = cums["det"].shape[1:]
+                cums.clear()
+                running.clear()
+                return shape
+
+            try:
+                await asyncio.to_thread(_prepare_tmp_sync)
+                for start_i in range(0, len(steps), batch_size):
+                    batch_steps = steps[start_i : start_i + batch_size]
+                    batch_msgs = await asyncio.gather(*(fetch_msgs(a, b, r) for a, b, r in batch_steps))
+                    await asyncio.to_thread(_write_hourly_batch_sync, start_i, batch_msgs)
+                    batch_msgs.clear()
+
+                grid_shape = await asyncio.to_thread(_flush_hourly_sync)
+
+                if six and variants6:
+                    c6_maps: Dict[str, np.ndarray] = {}
+                    acc6: Dict[str, np.ndarray] = {}
+
+                    def _init_six_sync() -> None:
+                        for name in variants6:
+                            c6_maps[name] = np.lib.format.open_memmap(
+                                tmp / f"cum6_{name}.npy", mode="w+", dtype=np.float16, shape=(len(hours6), *grid_shape)
+                            )
+                            c6_maps[name][0] = 0
+                            acc6[name] = np.zeros(grid_shape, np.float32)
+
+                    def _write_six_batch_sync(start_idx: int, batch_items) -> None:
+                        for offset, (_, _, msgs) in enumerate(batch_items):
+                            slot = start_idx + offset + 1
+                            for name in variants6:
+                                acc6[name] += decode_snow_message(msgs[name])[0]
+                                c6_maps[name][slot] = acc6[name].astype(np.float16)
+
+                    def _flush_six_sync() -> None:
+                        for c6 in c6_maps.values():
+                            c6.flush()
+                        c6_maps.clear()
+                        acc6.clear()
+
+                    await asyncio.to_thread(_init_six_sync)
+                    for start_i in range(0, len(six), batch_size):
+                        batch_six = six[start_i : start_i + batch_size]
+                        batch_msgs = await asyncio.gather(*(fetch_msgs(a, b, r) for a, b, r in batch_six))
+                        await asyncio.to_thread(_write_six_batch_sync, start_i, batch_msgs)
+                        batch_msgs.clear()
+                    await asyncio.to_thread(_flush_six_sync)
+
+                def _finalize_run_sync() -> Path:
+                    (tmp / "meta.json").write_text(json.dumps({
+                        "run": run.isoformat(),
+                        "hours": hours,
+                        "hours6": hours6,
+                        "variants6": variants6,
+                        "grid": meta_grid,
+                        "variants": list(VARIANTS),
+                        "units": "inches",
+                    }))
+                    if final.exists():
+                        shutil.rmtree(final)
+                    tmp.rename(final)
+                    return final
+
+                path = await asyncio.to_thread(_finalize_run_sync)
+            except Exception:
+                cums.clear()
+                running.clear()
+                if tmp.exists():
+                    await asyncio.to_thread(shutil.rmtree, tmp, True)
+                await asyncio.to_thread(_trim_process_heap)
+                raise
+
             self.set_run(SnowfallRun.load(path))
             await asyncio.to_thread(self._prune_old_runs)
+            await asyncio.to_thread(_trim_process_heap)
             secs = (datetime.now(timezone.utc) - t0).total_seconds()
             self.last_error = None
             print(f"❄️ Snowfall run {self._run.tag} ready (+{self._run.last_hour}h, {secs:.0f}s)")

@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+from collections import OrderedDict
 import time
 from datetime import datetime, timedelta, timezone
 from typing import Any, Dict, List, Optional, Tuple
@@ -42,7 +43,8 @@ CONUS_BBOX = [-125.5, 23.0, -66.0, 50.0]
 SUGGESTED_OPACITY = 0.68
 _NWS_HEADERS = {"Accept": "application/geo+json"}
 _ZONE_TTL_S = 7 * 86400
-_zone_cache: Dict[str, Tuple[float, List[List[List[float]]]]] = {}
+_MAX_ZONE_CACHE = 512
+_zone_cache: "OrderedDict[str, Tuple[float, List[List[List[float]]]]]" = OrderedDict()
 _alerts_cache: Dict[str, Tuple[float, SnowfallAlertsResponse]] = {}
 
 
@@ -107,8 +109,10 @@ def _point_in_rings(lon: float, lat: float, rings: List[List[List[float]]]) -> b
 
 
 async def _zone_rings(client, url: str) -> List[List[List[float]]]:
+    now = time.time()
     hit = _zone_cache.get(url)
-    if hit and time.time() - hit[0] < _ZONE_TTL_S:
+    if hit and now - hit[0] < _ZONE_TTL_S:
+        _zone_cache.move_to_end(url)
         return hit[1]
     try:
         r = await client.get(url, headers=_NWS_HEADERS, timeout=10.0)
@@ -116,7 +120,10 @@ async def _zone_rings(client, url: str) -> List[List[List[float]]]:
     except Exception:
         rings = []
     if rings:
-        _zone_cache[url] = (time.time(), rings)
+        _zone_cache[url] = (now, rings)
+        _zone_cache.move_to_end(url)
+        while len(_zone_cache) > _MAX_ZONE_CACHE:
+            _zone_cache.popitem(last=False)
     return rings
 
 

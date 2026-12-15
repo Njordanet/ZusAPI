@@ -912,6 +912,31 @@ class WeatherProviderService:
         self._bg_tasks: Set[asyncio.Task] = set()
         self._open_meteo_cooldown_until: Optional[datetime] = None
         self._open_meteo_429_streak: int = 0
+        self._last_cache_sweep: Optional[datetime] = None
+
+    def _sweep_expired_caches(self, now: datetime) -> None:
+        """Proactively remove expired entries from in-memory weather caches (at most once per 60s)."""
+        if self._last_cache_sweep is not None and (now - self._last_cache_sweep).total_seconds() < 60.0:
+            return
+        self._last_cache_sweep = now
+
+        cache_ttl = int(settings.cache_ttl_seconds or 0)
+        if cache_ttl > 0 and self._cache:
+            expired = [
+                k for k, entry in self._cache.items()
+                if (now - entry["cached_at"]).total_seconds() >= cache_ttl
+            ]
+            for k in expired:
+                self._cache.pop(k, None)
+
+        nwp_ttl = int(settings.nwp_base_ttl_seconds) if cache_ttl > 0 else 0
+        if nwp_ttl > 0 and self._nwp_base_cache:
+            expired_nwp = [
+                k for k, entry in self._nwp_base_cache.items()
+                if (now - entry["cached_at"]).total_seconds() >= nwp_ttl
+            ]
+            for k in expired_nwp:
+                self._nwp_base_cache.pop(k, None)
 
     def is_open_meteo_cooling_down(self) -> bool:
         if self._open_meteo_cooldown_until is None:
@@ -1004,6 +1029,7 @@ class WeatherProviderService:
             if nwp_ttl > 0:
                 self._nwp_base_cache[nwp_key] = {"cached_at": now, "data": data}
                 self._nwp_base_cache.move_to_end(nwp_key)
+                self._sweep_expired_caches(now)
                 while len(self._nwp_base_cache) > self._max_nwp_cache_entries:
                     self._nwp_base_cache.popitem(last=False)
             return data
@@ -2333,6 +2359,7 @@ class WeatherProviderService:
             "cached_at": now,
             "data": result,
         }
+        self._sweep_expired_caches(now)
         while len(self._cache) > self._max_cache_entries:
             self._cache.popitem(last=False)
         return result

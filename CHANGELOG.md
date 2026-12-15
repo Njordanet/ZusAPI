@@ -2,6 +2,13 @@
 
 All notable changes to this service will be documented in this file.
 
+## [v1.18.1] - 2026-12-15
+
+### Server Memory & Cache Efficiency
+- **Radar Cache Pruning**: Pruned stale intra-hour forecast grid entries, dropped redundant unblended grids once blended frames are generated, evicted superseded regional packs on dataset refresh, and capped the background surface cache.
+- **Batched Snowfall Ingest**: Streamed background snowfall dataset updates in small batches directly into memory-mapped storage and released freed heap memory afterward to eliminate refresh RAM spikes.
+- **Weather & Alert Cache Hygiene**: Added periodic expiration sweeps for in-memory weather caches and bounded the winter alert zone geometry cache with an LRU limit.
+
 ## [v1.18.0] - 2026-12-14
 
 ### iOS Notification Reliability, Time-Sensitive Alerts & Background Location Updates
